@@ -2,8 +2,8 @@ from typing import Any, Dict, List, Optional, Union
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.utils.env_checker import data_equivalence
+
 from ray.rllib.utils.numpy import LARGE_INTEGER, one_hot, one_hot_multidiscrete
 from ray.rllib.utils.serialization import gym_space_from_dict, gym_space_to_dict
 from ray.rllib.utils.spaces import graph_space_utils
@@ -100,7 +100,10 @@ class InfiniteLookbackBuffer:
         buffer.finalized = state["finalized"]
         buffer.space = gym_space_from_dict(state["space"]) if state["space"] else None
         # space_struct is set when space is assigned
-        from ray.rllib.utils.spaces.graph_space_utils import convert_list_to_graph_structure
+        from ray.rllib.utils.spaces.graph_space_utils import (
+            convert_list_to_graph_structure,
+        )
+
         buffer.data = convert_list_to_graph_structure(state["data"])
         return buffer
 
@@ -112,17 +115,20 @@ class InfiniteLookbackBuffer:
             index: The index at which to insert the item.
         """
         if self.finalized:
+
             def _insert(d, i):
                 if isinstance(d, RaggedBatch):
                     position = slice(index, index).indices(len(d))[0]
                     return d[:position] + RaggedBatch([i]) + d[position:]
-                if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
+                if (
+                    isinstance(i, tuple)
+                    and len(i) > 0
+                    and isinstance(i[0], gym.spaces.GraphInstance)
+                ):
                     return d[:index] + i + d[index:]
                 return np.insert(d, index, i, axis=0)
 
-            self.data = graph_space_utils.map_structure(
-                _insert, self.data, item
-            )
+            self.data = graph_space_utils.map_structure(_insert, self.data, item)
         else:
             self.data.insert(index, item)
 
@@ -134,16 +140,19 @@ class InfiniteLookbackBuffer:
                     [self.data, np.asarray(item)[np.newaxis]], axis=0
                 )
             else:
+
                 def _append(d, i):
                     if isinstance(d, RaggedBatch):
                         return d + RaggedBatch([i])
-                    if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
-                        return tuple([*d, *i])
+                    if (
+                        isinstance(i, tuple)
+                        and len(i) > 0
+                        and isinstance(i[0], gym.spaces.GraphInstance)
+                    ):
+                        return (*d, *i)
                     return np.concatenate([d, [i]], axis=0)
 
-                self.data = graph_space_utils.map_structure(
-                    _append, self.data, item
-                )
+                self.data = graph_space_utils.map_structure(_append, self.data, item)
         else:
             self.data.append(item)
 
@@ -156,8 +165,12 @@ class InfiniteLookbackBuffer:
             def _extend(d, i):
                 if isinstance(d, RaggedBatch):
                     return d + i
-                if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
-                    return tuple([*d, *i])
+                if (
+                    isinstance(i, tuple)
+                    and len(i) > 0
+                    and isinstance(i[0], gym.spaces.GraphInstance)
+                ):
+                    return (*d, *i)
                 return np.concatenate([d, i], axis=0)
 
             self.data = graph_space_utils.map_structure(
@@ -186,21 +199,24 @@ class InfiniteLookbackBuffer:
                 method).
         """
         if self.finalized:
+
             def _pop(d):
                 if isinstance(d, RaggedBatch):
                     position = index if index >= 0 else len(d) + index
                     if not 0 <= position < len(d):
                         raise IndexError(index)
                     return d[:position] + d[position + 1 :]
-                if isinstance(d, tuple) and len(d) > 0 and isinstance(d[0], gym.spaces.GraphInstance):
+                if (
+                    isinstance(d, tuple)
+                    and len(d) > 0
+                    and isinstance(d[0], gym.spaces.GraphInstance)
+                ):
                     # As np.delete below: a negative index counts from the end.
                     position = index % len(d)
-                    return d[:position] + d[position + 1:]
+                    return d[:position] + d[position + 1 :]
                 return np.delete(d, index, axis=0)
 
-            self.data = graph_space_utils.map_structure(
-                _pop, self.data
-            )
+            self.data = graph_space_utils.map_structure(_pop, self.data)
         else:
             self.data.pop(index)
 
@@ -321,8 +337,7 @@ class InfiniteLookbackBuffer:
         """
 
         if self.finalized:
-            raise RuntimeError(
-                f"Cannot `add` to a finalized {type(self).__name__}.")
+            raise RuntimeError(f"Cannot `add` to a finalized {type(self).__name__}.")
         else:
             # If `other` is an int, simply add it to all our values (if possible) and
             # use the result as the underlying data for the returned buffer.
@@ -335,7 +350,7 @@ class InfiniteLookbackBuffer:
             # lookback buffer anymore. We assume that `other`'s lookback buffer i
             # already at the end of `self`.
             elif isinstance(other, InfiniteLookbackBuffer):
-                data = self.data + other.data[other.lookback:]
+                data = self.data + other.data[other.lookback :]
             # `other` is a list, simply concat the two lists and use the result as
             # the underlying data for the returned buffer.
             else:
@@ -479,18 +494,23 @@ class InfiniteLookbackBuffer:
         data_to_use = self.data
         if _ignore_last_ts:
             if self.finalized:
+
                 def _slice(s):
                     return s[:-1]
 
-                data_to_use = graph_space_utils.map_structure(
-                    _slice, self.data)
+                data_to_use = graph_space_utils.map_structure(_slice, self.data)
             else:
                 data_to_use = self.data[:-1]
         if _add_last_ts_value is not None:
             if self.finalized:
+
                 def _append(s, t):
-                    if isinstance(t, tuple) and len(t) > 0 and isinstance(t[0], gym.spaces.GraphInstance):
-                        return tuple([*s, *t])
+                    if (
+                        isinstance(t, tuple)
+                        and len(t) > 0
+                        and isinstance(t[0], gym.spaces.GraphInstance)
+                    ):
+                        return (*s, *t)
                     return np.append(s, t)
 
                 data_to_use = graph_space_utils.map_structure(
@@ -515,17 +535,16 @@ class InfiniteLookbackBuffer:
         data_slice = None
         if slice_len > 0:
             if self.finalized:
+
                 def _slice(s):
                     return s[slice_]
 
-                data_slice = graph_space_utils.map_structure(
-                    _slice, data_to_use)
+                data_slice = graph_space_utils.map_structure(_slice, data_to_use)
             else:
                 data_slice = data_to_use[slice_]
 
             if one_hot_discrete:
-                data_slice = self._one_hot(
-                    data_slice, space_struct=self.space_struct)
+                data_slice = self._one_hot(data_slice, space_struct=self.space_struct)
 
         # Data is shorter than the range requested -> Fill the rest with `fill` data.
         if fill is not None and (fill_right_count > 0 or fill_left_count > 0):
@@ -543,8 +562,12 @@ class InfiniteLookbackBuffer:
                     if data_slice is not None:
 
                         def _extend(d, i):
-                            if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
-                                return tuple([*d, *i])
+                            if (
+                                isinstance(i, tuple)
+                                and len(i) > 0
+                                and isinstance(i[0], gym.spaces.GraphInstance)
+                            ):
+                                return (*d, *i)
                             return np.concatenate([d, i], axis=0)
 
                         data_slice = graph_space_utils.map_structure(
@@ -567,8 +590,12 @@ class InfiniteLookbackBuffer:
                     if data_slice is not None:
 
                         def _extend(d, i):
-                            if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
-                                return tuple([*d, *i])
+                            if (
+                                isinstance(i, tuple)
+                                and len(i) > 0
+                                and isinstance(i[0], gym.spaces.GraphInstance)
+                            ):
+                                return (*d, *i)
                             return np.concatenate([d, i], axis=0)
 
                         data_slice = graph_space_utils.map_structure(
@@ -599,6 +626,7 @@ class InfiniteLookbackBuffer:
 
         if data_slice is None:
             if self.finalized:
+
                 def _slice(s):
                     return s[slice_]
 
@@ -619,6 +647,7 @@ class InfiniteLookbackBuffer:
         # (it shouldn't). If it does, raise an error.
         try:
             if self.finalized:
+
                 def __set(s, n):
                     if self.space:
                         assert self.space.contains(n[0])
@@ -668,21 +697,29 @@ class InfiniteLookbackBuffer:
         data_to_use = self.data
         if _ignore_last_ts:
             if self.finalized:
+
                 def _slice(s):
-                    if isinstance(s, tuple) and len(s) > 0 and isinstance(s[0], gym.spaces.GraphInstance):
+                    if (
+                        isinstance(s, tuple)
+                        and len(s) > 0
+                        and isinstance(s[0], gym.spaces.GraphInstance)
+                    ):
                         return s[:-1]
                     return s[:-1]
 
-                data_to_use = graph_space_utils.map_structure(
-                    _slice, self.data)
+                data_to_use = graph_space_utils.map_structure(_slice, self.data)
             else:
                 data_to_use = self.data[:-1]
         if _add_last_ts_value is not None:
             if self.finalized:
 
                 def _extend(d, i):
-                    if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
-                        return tuple([*d, *i])
+                    if (
+                        isinstance(i, tuple)
+                        and len(i) > 0
+                        and isinstance(i[0], gym.spaces.GraphInstance)
+                    ):
+                        return (*d, *i)
                     return np.concatenate([d, i], axis=0)
 
                 data_to_use = graph_space_utils.map_structure(
@@ -705,9 +742,14 @@ class InfiniteLookbackBuffer:
 
         try:
             if self.finalized:
+
                 def _slice(s):
-                    if isinstance(s, tuple) and len(s) > 0 and isinstance(s[0], gym.spaces.GraphInstance):
-                        return tuple([s[idx]])
+                    if (
+                        isinstance(s, tuple)
+                        and len(s) > 0
+                        and isinstance(s[0], gym.spaces.GraphInstance)
+                    ):
+                        return (s[idx],)
                     return s[idx]
 
                 data = graph_space_utils.map_structure(_slice, data_to_use)
@@ -844,13 +886,11 @@ class InfiniteLookbackBuffer:
             fill_right_count = -stop - 1
             stop = -LARGE_INTEGER
 
-        assert start >= 0 and (stop >= 0 or stop == -
-                               LARGE_INTEGER), (start, stop)
+        assert start >= 0 and (stop >= 0 or stop == -LARGE_INTEGER), (start, stop)
 
         step = slice_.step if slice_.step is not None else 1
         slice_ = slice(start, stop, step)
-        slice_len = max(
-            0, (stop - start + (step - (1 if step > 0 else -1))) // step)
+        slice_len = max(0, (stop - start + (step - (1 if step > 0 else -1))) // step)
         return slice_, slice_len, fill_left_count, fill_right_count
 
     def _one_hot(self, data, space_struct):
@@ -869,9 +909,9 @@ class InfiniteLookbackBuffer:
 
         if isinstance(data, list):
             data = [
-                graph_space_utils.map_structure(_convert, dslice, space_struct) for dslice in data
+                graph_space_utils.map_structure(_convert, dslice, space_struct)
+                for dslice in data
             ]
         else:
-            data = graph_space_utils.map_structure(
-                _convert, data, space_struct)
+            data = graph_space_utils.map_structure(_convert, data, space_struct)
         return data

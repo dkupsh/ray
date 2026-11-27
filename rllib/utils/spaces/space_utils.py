@@ -64,7 +64,7 @@ def is_composite_space(space: gym.Space) -> bool:
         gym.spaces.Graph,
         gym.spaces.Sequence,
         gym.spaces.Tuple,
-        gym.spaces.GraphInstance
+        gym.spaces.GraphInstance,
     ]:
         return True
     else:
@@ -219,6 +219,7 @@ def get_dummy_batch_for_space(
         return RaggedBatch(rows) if batch_size else rows[0]
 
     if isinstance(space, gym.spaces.Graph):
+
         def generate_graph_dummy() -> gym.spaces.GraphInstance:
             gen = np.random.Generator(np.random.PCG64())
             num_nodes = gen.integers(low=5, high=10)
@@ -234,7 +235,7 @@ def get_dummy_batch_for_space(
                     fill_value=fill_value,
                     time_size=time_size,
                     time_major=time_major,
-                    one_hot_discrete=one_hot_discrete
+                    one_hot_discrete=one_hot_discrete,
                 ).reshape(num_nodes, -1),
                 edges=get_dummy_batch_for_space(
                     space.edge_space,
@@ -242,7 +243,7 @@ def get_dummy_batch_for_space(
                     fill_value=fill_value,
                     time_size=time_size,
                     time_major=time_major,
-                    one_hot_discrete=one_hot_discrete
+                    one_hot_discrete=one_hot_discrete,
                 ).reshape(num_edges, -1),
                 edge_links=edge_links,
             )
@@ -384,11 +385,15 @@ def batch(
         # PATCH: Handle GraphInstances and lists of GraphInstances specially
         # GraphInstances should be batched as tuples, not stacked
         if isinstance(s[0], gym.spaces.GraphInstance):
-            return tuple([item for item in s])
-        elif isinstance(s[0], tuple) and len(s[0]) > 0 and isinstance(s[0][0], gym.spaces.GraphInstance):
+            return tuple(s)
+        elif (
+            isinstance(s[0], tuple)
+            and len(s[0]) > 0
+            and isinstance(s[0][0], gym.spaces.GraphInstance)
+        ):
             list_of_instances = []
             for i in s:
-                list_of_instances.extend([j for j in i])
+                list_of_instances.extend(list(i))
             return tuple(list_of_instances)
 
         if individual_items_already_have_batch_dim:
@@ -453,8 +458,7 @@ def unbatch(batches_struct):
         out.append(
             graph_space_utils.unflatten_as(
                 batches_struct,
-                [None if batch is None else batch[batch_pos]
-                 for batch in flat_batches],
+                [None if batch is None else batch[batch_pos] for batch in flat_batches],
             )
         )
 
