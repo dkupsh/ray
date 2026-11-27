@@ -1,0 +1,45 @@
+"""Unpadded batches of arrays with a variable leading dimension."""
+
+from numbers import Integral
+
+import numpy as np
+
+from ray.util.annotations import DeveloperAPI
+
+
+class RaggedArray(np.ndarray):
+    """Mark an individual NumPy row so batching never stacks its contents."""
+
+
+@DeveloperAPI
+class RaggedBatch:
+    """A batch-axis leaf whose items are NumPy arrays or framework tensors.
+
+    Each item retains its own leading extent and dtype. A leaf stays ragged
+    even when the rows in one batch happen to have equal shapes.
+    """
+
+    def __init__(self, rows):
+        self._rows = tuple(rows)
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __getitem__(self, index):
+        if isinstance(index, Integral):
+            row = self._rows[index]
+            return row.view(RaggedArray) if isinstance(row, np.ndarray) else row
+        if isinstance(index, slice):
+            return RaggedBatch(self._rows[index])
+        return RaggedBatch(self._rows[i] for i in index)
+
+    def __add__(self, other):
+        if not isinstance(other, RaggedBatch):
+            return NotImplemented
+        return RaggedBatch((*self._rows, *other._rows))
+
+    def map(self, convert):
+        return RaggedBatch(convert(row) for row in self._rows)

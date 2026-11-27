@@ -23,6 +23,7 @@ from ray.rllib.utils import force_list
 from ray.rllib.utils.annotations import OverrideToImplementCustomLogic, override
 from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics.metrics_logger import MetricsLogger
+from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.rllib.utils.spaces.space_utils import BatchedNdArray
 from ray.rllib.utils.typing import AgentID, EpisodeType, ModuleID, StateDict
 from ray.util.annotations import PublicAPI
@@ -717,7 +718,7 @@ class ConnectorV2(Checkpointable, abc.ABC):
         else:
 
             def _tag(s):
-                return BatchedNdArray(s)
+                return s if isinstance(s, RaggedBatch) else BatchedNdArray(s)
 
             tagged = tree.map_structure(_tag, items_to_add)
 

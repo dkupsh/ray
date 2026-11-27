@@ -9,6 +9,7 @@ from gymnasium.spaces import Discrete, MultiDiscrete
 from ray._common.deprecation import Deprecated
 from ray.rllib.utils.annotations import PublicAPI
 from ray.rllib.utils.framework import try_import_tf, try_import_torch
+from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.rllib.utils.typing import SpaceStruct, TensorStructType, TensorType, Union
 
 tf1, tf, tfv = try_import_tf()
@@ -136,6 +137,8 @@ def convert_to_numpy(x: TensorStructType, reduce_type: bool = True) -> TensorStr
     # The mapping function used to numpyize torch/tf Tensors (and move them
     # to the CPU beforehand).
     def mapping(item):
+        if isinstance(item, RaggedBatch):
+            return item.map(lambda row: convert_to_numpy(row, reduce_type=False))
         if torch and isinstance(item, torch.Tensor):
             ret = (
                 item.cpu().item()

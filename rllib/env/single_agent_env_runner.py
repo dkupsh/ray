@@ -53,7 +53,7 @@ from ray.rllib.utils.metrics import (
     TIME_BETWEEN_SAMPLING,
     WEIGHTS_SEQ_NO,
 )
-from ray.rllib.utils.spaces.space_utils import unbatch
+from ray.rllib.utils.spaces.space_utils import unbatch, unbatch_vector_observations
 from ray.rllib.utils.typing import EpisodeID, ResultDict, StateDict
 from ray.tune.registry import ENV_CREATOR, _global_registry
 from ray.util import log_once
@@ -382,7 +382,8 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
                 continue
 
             observations, rewards, terminateds, truncateds, infos = results
-            observations, actions = unbatch(observations), unbatch(actions)
+            observations = unbatch_vector_observations(observations, self.env)
+            actions = unbatch(actions)
 
             call_on_episode_start = set()
             for env_index in range(self.num_envs):
@@ -800,7 +801,7 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
             # TODO (sven): Support options?
             options=None,
         )
-        observations = unbatch(observations)
+        observations = unbatch_vector_observations(observations, self.env)
 
         # Set initial obs and infos in the episodes.
         for env_index in range(self.num_envs):

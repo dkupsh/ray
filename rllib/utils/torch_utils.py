@@ -8,12 +8,13 @@ import numpy as np
 import tree  # pip install dm_tree
 from gymnasium.spaces import Discrete, MultiDiscrete
 from packaging import version
-from ray.rllib.utils.spaces import graph_space_utils
 
 from ray.rllib.models.repeated_values import RepeatedValues
 from ray.rllib.utils.annotations import DeveloperAPI, OldAPIStack, PublicAPI
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.numpy import SMALL_NUMBER
+from ray.rllib.utils.spaces import graph_space_utils
+from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.rllib.utils.typing import (
     LocalOptimizer,
     NetworkType,
@@ -277,6 +278,9 @@ def convert_to_torch_tensor(
         # Pass through None values.
         if item is None:
             return item
+
+        if isinstance(item, RaggedBatch):
+            return item.map(lambda row: mapping(row, item_stream))
 
         # Special handling for "RepeatedValues" types.
         if isinstance(item, RepeatedValues):

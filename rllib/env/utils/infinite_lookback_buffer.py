@@ -4,10 +4,10 @@ import gymnasium as gym
 import numpy as np
 import tree  # pip install dm_tree
 from gymnasium.utils.env_checker import data_equivalence
-from ray.rllib.utils.spaces import graph_space_utils
-
 from ray.rllib.utils.numpy import LARGE_INTEGER, one_hot, one_hot_multidiscrete
 from ray.rllib.utils.serialization import gym_space_from_dict, gym_space_to_dict
+from ray.rllib.utils.spaces import graph_space_utils
+from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.rllib.utils.spaces.space_utils import (
     batch,
     get_base_struct_from_space,
@@ -113,6 +113,9 @@ class InfiniteLookbackBuffer:
         """
         if self.finalized:
             def _insert(d, i):
+                if isinstance(d, RaggedBatch):
+                    position = slice(index, index).indices(len(d))[0]
+                    return d[:position] + RaggedBatch([i]) + d[position:]
                 if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
                     return d[:index] + i + d[index:]
                 return np.insert(d, index, i, axis=0)
@@ -132,6 +135,8 @@ class InfiniteLookbackBuffer:
                 )
             else:
                 def _append(d, i):
+                    if isinstance(d, RaggedBatch):
+                        return d + RaggedBatch([i])
                     if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
                         return tuple([*d, *i])
                     return np.concatenate([d, [i]], axis=0)
@@ -149,6 +154,8 @@ class InfiniteLookbackBuffer:
             #  probably rather do: `tree.map_structure(..., self.data,
             #  tree.map_structure(lambda *s: np.array(*s), *items)`)??
             def _extend(d, i):
+                if isinstance(d, RaggedBatch):
+                    return d + i
                 if isinstance(i, tuple) and len(i) > 0 and isinstance(i[0], gym.spaces.GraphInstance):
                     return tuple([*d, *i])
                 return np.concatenate([d, i], axis=0)
@@ -180,6 +187,11 @@ class InfiniteLookbackBuffer:
         """
         if self.finalized:
             def _pop(d):
+                if isinstance(d, RaggedBatch):
+                    position = index if index >= 0 else len(d) + index
+                    if not 0 <= position < len(d):
+                        raise IndexError(index)
+                    return d[:position] + d[position + 1 :]
                 if isinstance(d, tuple) and len(d) > 0 and isinstance(d[0], gym.spaces.GraphInstance):
                     # As np.delete below: a negative index counts from the end.
                     position = index % len(d)

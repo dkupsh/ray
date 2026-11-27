@@ -200,6 +200,12 @@ def gym_space_to_dict(space: gym.spaces.Space) -> Dict:
         return _multi_discrete(space)
     elif isinstance(space, gym.spaces.Graph):
         return _graph(space)
+    elif isinstance(space, gym.spaces.Sequence):
+        return {
+            "space": "sequence",
+            "feature_space": gym_space_to_dict(space.feature_space),
+            "stack": space.stack,
+        }
     elif isinstance(space, gym.spaces.Tuple):
         return _tuple(space)
     elif isinstance(space, gym.spaces.Dict):
@@ -264,6 +270,11 @@ def gym_space_from_dict(d: Dict) -> gym.spaces.Space:
             edge_space=None if edge_space is None else gym_space_from_dict(edge_space),
         )
 
+    def _sequence(d: Dict) -> gym.spaces.Sequence:
+        return gym.spaces.Sequence(
+            gym_space_from_dict(d["feature_space"]), stack=d["stack"]
+        )
+
     def _discrete(d: Dict) -> gym.spaces.Discrete:
         return gym.spaces.Discrete(**__common(d))
 
@@ -322,6 +333,7 @@ def gym_space_from_dict(d: Dict) -> gym.spaces.Space:
         "simplex": _simplex,
         "repeated": _repeated,
         "graph": _graph,
+        "sequence": _sequence,
         "flex_dict": _flex_dict,
         "text": _text,
     }

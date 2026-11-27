@@ -6,6 +6,7 @@ import tree  # pip install dm_tree
 
 from ray.rllib.utils.annotations import DeveloperAPI
 from ray.rllib.utils.spaces import graph_space_utils
+from ray.rllib.utils.spaces.ragged import RaggedArray, RaggedBatch
 
 
 @DeveloperAPI
@@ -204,6 +205,19 @@ def get_dummy_batch_for_space(
         elif isinstance(space, gym.spaces.MultiDiscrete):
             space = gym.spaces.Box(0.0, 1.0, (np.sum(space.nvec),), np.float32)
 
+    if _is_ragged_array_space(space):
+        rows = [
+            np.asarray(
+                space.sample()
+                if fill_value == "random"
+                else get_dummy_batch_for_space(
+                    space.feature_space, batch_size=1, fill_value=fill_value
+                )
+            ).view(RaggedArray)
+            for _ in range(batch_size or 1)
+        ]
+        return RaggedBatch(rows) if batch_size else rows[0]
+
     if isinstance(space, gym.spaces.Graph):
         def generate_graph_dummy() -> gym.spaces.GraphInstance:
             gen = np.random.Generator(np.random.PCG64())
@@ -358,9 +372,15 @@ def batch(
     if individual_items_already_have_batch_dim == "auto":
         flat = graph_space_utils.flatten(list_of_structs[0])
         individual_items_already_have_batch_dim = isinstance(
-            flat[0], BatchedNdArray) or isinstance(flat[0], tuple)
+            flat[0], (BatchedNdArray, RaggedBatch, tuple)
+        )
 
     def batch_func(*s):
+        if isinstance(s[0], RaggedBatch):
+            return RaggedBatch(row for part in s for row in part)
+        if isinstance(s[0], RaggedArray):
+            return RaggedBatch(s)
+
         # PATCH: Handle GraphInstances and lists of GraphInstances specially
         # GraphInstances should be batched as tuples, not stacked
         if isinstance(s[0], gym.spaces.GraphInstance):
@@ -376,7 +396,6 @@ def batch(
         else:
             return np.ascontiguousarray(np.stack(s, axis=0))
 
-    np_func = np.concatenate if individual_items_already_have_batch_dim else np.stack
     # PATCH: Disable strict type checking for graph structures to allow variable structures
     try:
         ret = graph_space_utils.map_structure(
@@ -440,6 +459,31 @@ def unbatch(batches_struct):
         )
 
     return out
+
+
+def _is_ragged_array_space(space):
+    return (
+        isinstance(space, gym.spaces.Sequence)
+        and space.stack
+        and isinstance(space.feature_space, gym.spaces.Box)
+    )
+
+
+def unbatch_vector_observations(observations, vector_env):
+    """Split Gymnasium's vector layout, marking stacked Sequence leaves."""
+    space = get_base_struct_from_space(vector_env.single_observation_space)
+    if not any(_is_ragged_array_space(leaf) for leaf in tree.flatten(space)):
+        return unbatch(observations)
+
+    def mark(leaf_space, row):
+        return row.view(RaggedArray) if _is_ragged_array_space(leaf_space) else row
+
+    return [
+        tree.map_structure_up_to(space, mark, space, sample)
+        for sample in gym.vector.utils.iterate(
+            vector_env.observation_space, observations
+        )
+    ]
 
 
 @DeveloperAPI

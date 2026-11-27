@@ -9,6 +9,7 @@ import gymnasium as gym
 import numpy as np
 import tree  # pip install dm_tree
 from ray.rllib.utils.spaces import graph_space_utils
+from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from ray._common.deprecation import Deprecated, deprecation_warning
 from ray.rllib.core.columns import Columns
@@ -1827,7 +1828,9 @@ def _concat_values(*values, time_major=None) -> TensorType:
             (time_major=False) or the second axis (time_major=True).
     """
     from gymnasium.spaces.graph import GraphInstance
-    if torch and torch.is_tensor(values[0]):
+    if isinstance(values[0], RaggedBatch):
+        return RaggedBatch(row for value in values for row in value)
+    elif torch and torch.is_tensor(values[0]):
         return torch.cat(values, dim=1 if time_major else 0)
     elif isinstance(values[0], np.ndarray):
         return np.concatenate(values, axis=1 if time_major else 0)
