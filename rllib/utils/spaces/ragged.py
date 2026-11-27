@@ -41,5 +41,15 @@ class RaggedBatch:
             return NotImplemented
         return RaggedBatch((*self._rows, *other._rows))
 
+    def replace(self, index, value):
+        """Replace one time-axis row or an equal-length slice of rows."""
+        rows = list(self._rows)
+        if isinstance(index, slice) and len(range(*index.indices(len(rows)))) != len(
+            value
+        ):
+            raise IndexError("RaggedBatch slice replacement cannot change its length")
+        rows[index] = value
+        return RaggedBatch(rows)
+
     def map(self, convert):
         return RaggedBatch(convert(row) for row in self._rows)

@@ -4,16 +4,51 @@ import gymnasium as gym
 import numpy as np
 from gymnasium.utils.env_checker import data_equivalence
 
-from ray.rllib.utils.numpy import LARGE_INTEGER, one_hot, one_hot_multidiscrete
+from ray.rllib.utils.numpy import one_hot, one_hot_multidiscrete
 from ray.rllib.utils.serialization import gym_space_from_dict, gym_space_to_dict
 from ray.rllib.utils.spaces import graph_space_utils
-from ray.rllib.utils.spaces.ragged import RaggedBatch
+from ray.rllib.utils.spaces.ragged import RaggedArray, RaggedBatch
 from ray.rllib.utils.spaces.space_utils import (
     batch,
     get_base_struct_from_space,
     get_dummy_batch_for_space,
+    unbatch,
 )
 from ray.util.annotations import DeveloperAPI
+
+
+def _join_batches(left, right):
+    if isinstance(left, RaggedBatch):
+        return left + right
+    if (
+        isinstance(right, tuple)
+        and right
+        and isinstance(right[0], gym.spaces.GraphInstance)
+    ):
+        return left + right
+    return np.concatenate([left, right], axis=0)
+
+
+def _append_row(data, row):
+    if isinstance(data, RaggedBatch):
+        return data + RaggedBatch([row])
+    if isinstance(row, tuple) and row and isinstance(row[0], gym.spaces.GraphInstance):
+        return data + row
+    return np.concatenate([data, [row]], axis=0)
+
+
+def _replace_rows(data, index, replacement):
+    if isinstance(index, slice) and len(data[index]) != len(replacement):
+        raise IndexError("Slice replacement cannot change the number of timesteps")
+    if isinstance(data, RaggedBatch):
+        return data.replace(index, replacement)
+    if isinstance(data, tuple):
+        rows = list(data)
+        rows[index] = replacement if isinstance(index, slice) else replacement[0]
+        return tuple(rows)
+    result = data.copy()
+    result[index] = replacement
+    return result
 
 
 @DeveloperAPI
@@ -140,48 +175,36 @@ class InfiniteLookbackBuffer:
                     [self.data, np.asarray(item)[np.newaxis]], axis=0
                 )
             else:
-
-                def _append(d, i):
-                    if isinstance(d, RaggedBatch):
-                        return d + RaggedBatch([i])
-                    if (
-                        isinstance(i, tuple)
-                        and len(i) > 0
-                        and isinstance(i[0], gym.spaces.GraphInstance)
-                    ):
-                        return (*d, *i)
-                    return np.concatenate([d, [i]], axis=0)
-
-                self.data = graph_space_utils.map_structure(_append, self.data, item)
+                self.data = graph_space_utils.map_structure(
+                    _append_row, self.data, item
+                )
         else:
             self.data.append(item)
 
     def extend(self, items) -> None:
         """Appends all items in `items` to the end of this buffer."""
         if self.finalized:
-            # TODO (sven): When extending with a list of structs, we should
-            #  probably rather do: `tree.map_structure(..., self.data,
-            #  tree.map_structure(lambda *s: np.array(*s), *items)`)??
-            def _extend(d, i):
-                if isinstance(d, RaggedBatch):
-                    return d + i
-                if (
-                    isinstance(i, tuple)
-                    and len(i) > 0
-                    and isinstance(i[0], gym.spaces.GraphInstance)
-                ):
-                    return (*d, *i)
-                return np.concatenate([d, i], axis=0)
-
-            self.data = graph_space_utils.map_structure(
-                _extend,
-                self.data,
-                # Note, we could have dictionaries here.
-                np.array(items) if isinstance(items, list) else items,
-            )
+            if isinstance(items, list):
+                if not items:
+                    return
+                items = self._batch_rows(items)
+            self.data = graph_space_utils.map_structure(_join_batches, self.data, items)
         else:
             for item in items:
                 self.append(item)
+
+    def _batch_rows(self, rows):
+        if isinstance(self.data, np.ndarray) and rows:
+            return np.asarray(rows)
+
+        def _batch_leaf(data, *items):
+            if isinstance(data, RaggedBatch):
+                return RaggedBatch(items)
+            return batch(list(items), individual_items_already_have_batch_dim=False)
+
+        if not rows:
+            return graph_space_utils.map_structure(lambda d: d[:0], self.data)
+        return graph_space_utils.map_structure(_batch_leaf, self.data, *rows)
 
     def concat(self, other: "InfiniteLookbackBuffer") -> None:
         """Concatenates the data of `other` (w/o its lookback) to `self`.
@@ -189,7 +212,7 @@ class InfiniteLookbackBuffer:
         Args:
             other: The other InfiniteLookbackBuffer to be concatenated to self.
         """
-        self.data.extend(other.get())
+        self.extend(other.get())
 
     def pop(self, index: int = -1) -> None:
         """Removes the item at `index` from this buffer, but does NOT return it.
@@ -305,7 +328,7 @@ class InfiniteLookbackBuffer:
                 for idx in indices
             ]
             if self.finalized:
-                data = batch(data)
+                data = batch(data) if data else self._batch_rows(data)
         else:
             assert isinstance(indices, int)
             data = self._get_int_index(
@@ -409,9 +432,22 @@ class InfiniteLookbackBuffer:
                 neg_index_as_lookback=neg_index_as_lookback,
             )
         elif isinstance(at_indices, list):
-            for i, idx in enumerate(at_indices):
+            if not at_indices:
+                return
+            if self.finalized and not isinstance(new_data, list):
+                new_data = unbatch(new_data)
+            if len(new_data) != len(at_indices):
+                raise IndexError(
+                    "The number of replacements must match the index count"
+                )
+            length = self.len_incl_lookback()
+            for idx in at_indices:
+                actual_idx = self._set_index(idx, neg_index_as_lookback)
+                if not -length <= actual_idx < length:
+                    raise IndexError(f"Cannot `set()` value at index {idx}")
+            for idx, row in zip(at_indices, new_data):
                 self._set_int_index(
-                    new_data[i],
+                    row,
                     idx=idx,
                     neg_index_as_lookback=neg_index_as_lookback,
                 )
@@ -451,6 +487,30 @@ class InfiniteLookbackBuffer:
 
     def _set_all_data(self, new_data):
         self._set_slice(new_data, slice(0, None))
+
+    def _fill_rows(self, fill, batch_size, one_hot_discrete):
+        if self.space is not None:
+            return get_dummy_batch_for_space(
+                self.space,
+                fill_value=fill,
+                batch_size=batch_size,
+                one_hot_discrete=one_hot_discrete,
+            )
+        if not self.finalized:
+            return [fill] * batch_size if batch_size else fill
+
+        def _fill_leaf(data):
+            if isinstance(data, RaggedBatch):
+                # With no space, infer the feature shape and dtype from a stored row.
+                shape = (1, *data[0].shape[1:]) if len(data) else (1,)
+                dtype = data[0].dtype if len(data) else None
+                row = np.full(shape, fill, dtype=dtype).view(RaggedArray)
+                return RaggedBatch([row] * batch_size) if batch_size else row
+            if not batch_size:
+                return fill
+            return np.full((batch_size, *np.shape(data)[1:]), fill)
+
+        return graph_space_utils.map_structure(_fill_leaf, self.data)
 
     def _get_slice(
         self,
@@ -503,23 +563,11 @@ class InfiniteLookbackBuffer:
                 data_to_use = self.data[:-1]
         if _add_last_ts_value is not None:
             if self.finalized:
-
-                def _append(s, t):
-                    if (
-                        isinstance(t, tuple)
-                        and len(t) > 0
-                        and isinstance(t[0], gym.spaces.GraphInstance)
-                    ):
-                        return (*s, *t)
-                    return np.append(s, t)
-
                 data_to_use = graph_space_utils.map_structure(
-                    _append,
-                    data_to_use.copy(),
-                    _add_last_ts_value,
+                    _append_row, data_to_use, _add_last_ts_value
                 )
             else:
-                data_to_use = np.append(data_to_use.copy(), _add_last_ts_value)
+                data_to_use = [*data_to_use, _add_last_ts_value]
 
         slice_, slice_len, fill_left_count, fill_right_count = self._interpret_slice(
             slice_,
@@ -550,74 +598,26 @@ class InfiniteLookbackBuffer:
         if fill is not None and (fill_right_count > 0 or fill_left_count > 0):
             if self.finalized:
                 if fill_left_count:
-                    if self.space is None:
-                        fill_batch = np.array([fill] * fill_left_count)
-                    else:
-                        fill_batch = get_dummy_batch_for_space(
-                            self.space,
-                            fill_value=fill,
-                            batch_size=fill_left_count,
-                            one_hot_discrete=one_hot_discrete,
+                    left = self._fill_rows(fill, fill_left_count, one_hot_discrete)
+                    data_slice = (
+                        left
+                        if data_slice is None
+                        else graph_space_utils.map_structure(
+                            _join_batches, left, data_slice
                         )
-                    if data_slice is not None:
-
-                        def _extend(d, i):
-                            if (
-                                isinstance(i, tuple)
-                                and len(i) > 0
-                                and isinstance(i[0], gym.spaces.GraphInstance)
-                            ):
-                                return (*d, *i)
-                            return np.concatenate([d, i], axis=0)
-
-                        data_slice = graph_space_utils.map_structure(
-                            _extend,
-                            fill_batch,
-                            data_slice,
-                        )
-                    else:
-                        data_slice = fill_batch
+                    )
                 if fill_right_count:
-                    if self.space is None:
-                        fill_batch = np.array([fill] * fill_right_count)
-                    else:
-                        fill_batch = get_dummy_batch_for_space(
-                            self.space,
-                            fill_value=fill,
-                            batch_size=fill_right_count,
-                            one_hot_discrete=one_hot_discrete,
+                    right = self._fill_rows(fill, fill_right_count, one_hot_discrete)
+                    data_slice = (
+                        right
+                        if data_slice is None
+                        else graph_space_utils.map_structure(
+                            _join_batches, data_slice, right
                         )
-                    if data_slice is not None:
-
-                        def _extend(d, i):
-                            if (
-                                isinstance(i, tuple)
-                                and len(i) > 0
-                                and isinstance(i[0], gym.spaces.GraphInstance)
-                            ):
-                                return (*d, *i)
-                            return np.concatenate([d, i], axis=0)
-
-                        data_slice = graph_space_utils.map_structure(
-                            _extend,
-                            fill_batch,
-                            data_slice,
-                        )
-                    else:
-                        data_slice = fill_batch
+                    )
 
             else:
-                if self.space is None:
-                    fill_batch = [fill]
-                else:
-                    fill_batch = [
-                        get_dummy_batch_for_space(
-                            self.space,
-                            fill_value=fill,
-                            batch_size=0,
-                            one_hot_discrete=one_hot_discrete,
-                        )
-                    ]
+                fill_batch = [self._fill_rows(fill, 0, one_hot_discrete)]
                 data_slice = (
                     fill_batch * fill_left_count
                     + (data_slice if data_slice is not None else [])
@@ -641,26 +641,29 @@ class InfiniteLookbackBuffer:
         slice_,
         neg_index_as_lookback=False,
     ):
-        slice_, _, _, _ = self._interpret_slice(slice_, neg_index_as_lookback)
+        slice_, slice_len, _, _ = self._interpret_slice(slice_, neg_index_as_lookback)
 
         # Check, whether the setting to new_data changes the length of self
         # (it shouldn't). If it does, raise an error.
         try:
             if self.finalized:
-
-                def __set(s, n):
-                    if self.space:
-                        assert self.space.contains(n[0])
-                    assert len(s[slice_]) == len(n)
-
-                    if isinstance(s, tuple):
-                        return_tuple = list(s)
-                        return_tuple[slice_] = list(n)
-                        s = tuple(return_tuple)
-                    else:
-                        s[slice_] = n
-
-                graph_space_utils.map_structure(__set, self.data, new_data)
+                if isinstance(new_data, list):
+                    if len(new_data) != slice_len:
+                        raise IndexError(
+                            "Slice replacement cannot change the number of timesteps"
+                        )
+                    if not new_data:
+                        return
+                    new_data = self._batch_rows(new_data)
+                if isinstance(self.data, np.ndarray):
+                    assert len(new_data) == slice_len
+                    self.data[slice_] = new_data
+                else:
+                    self.data = graph_space_utils.map_structure(
+                        lambda data, rows: _replace_rows(data, slice_, rows),
+                        self.data,
+                        new_data,
+                    )
             else:
                 assert len(self.data[slice_]) == len(new_data)
                 self.data[slice_] = new_data
@@ -697,37 +700,18 @@ class InfiniteLookbackBuffer:
         data_to_use = self.data
         if _ignore_last_ts:
             if self.finalized:
-
-                def _slice(s):
-                    if (
-                        isinstance(s, tuple)
-                        and len(s) > 0
-                        and isinstance(s[0], gym.spaces.GraphInstance)
-                    ):
-                        return s[:-1]
-                    return s[:-1]
-
-                data_to_use = graph_space_utils.map_structure(_slice, self.data)
+                data_to_use = graph_space_utils.map_structure(
+                    lambda s: s[:-1], self.data
+                )
             else:
                 data_to_use = self.data[:-1]
         if _add_last_ts_value is not None:
             if self.finalized:
-
-                def _extend(d, i):
-                    if (
-                        isinstance(i, tuple)
-                        and len(i) > 0
-                        and isinstance(i[0], gym.spaces.GraphInstance)
-                    ):
-                        return (*d, *i)
-                    return np.concatenate([d, i], axis=0)
-
                 data_to_use = graph_space_utils.map_structure(
-                    _extend, data_to_use, _add_last_ts_value
+                    _append_row, data_to_use, _add_last_ts_value
                 )
             else:
-                data_to_use = data_to_use.copy()
-                data_to_use.append(_add_last_ts_value)
+                data_to_use = [*data_to_use, _add_last_ts_value]
 
         # If index >= 0 -> Ignore lookback buffer.
         # Otherwise, include lookback buffer.
@@ -738,7 +722,11 @@ class InfiniteLookbackBuffer:
         # have to fill, if required. Invalidate the index by setting it to one larger
         # than max.
         if neg_index_as_lookback and idx < 0:
-            idx = len(self) + self.lookback - (_ignore_last_ts is True)
+            idx = (
+                self.len_incl_lookback()
+                - int(_ignore_last_ts)
+                + int(_add_last_ts_value is not None)
+            )
 
         try:
             if self.finalized:
@@ -758,14 +746,7 @@ class InfiniteLookbackBuffer:
         # Out of range index -> If `fill`, use a fill dummy (B=0), if not, error out.
         except IndexError as e:
             if fill is not None:
-                if self.space is None:
-                    return fill
-                return get_dummy_batch_for_space(
-                    self.space,
-                    fill_value=fill,
-                    batch_size=0,
-                    one_hot_discrete=one_hot_discrete,
-                )
+                return self._fill_rows(fill, 0, one_hot_discrete)
             else:
                 raise e from ValueError(f"Trying to get index {idx} from {data_to_use}")
 
@@ -774,7 +755,7 @@ class InfiniteLookbackBuffer:
             data = self._one_hot(data, self.space_struct)
         return data
 
-    def _set_int_index(self, new_data, idx, neg_index_as_lookback):
+    def _set_index(self, idx, neg_index_as_lookback):
         actual_idx = idx
         # If index >= 0 -> Ignore lookback buffer.
         # Otherwise, include lookback buffer.
@@ -785,24 +766,18 @@ class InfiniteLookbackBuffer:
         # have to fill, if required. Invalidate the index by setting it to one larger
         # than max.
         if neg_index_as_lookback and actual_idx < 0:
-            actual_idx = len(self) + self.lookback
+            actual_idx = self.len_incl_lookback()
+        return actual_idx
 
+    def _set_int_index(self, new_data, idx, neg_index_as_lookback):
+        actual_idx = self._set_index(idx, neg_index_as_lookback)
         try:
-            if self.finalized:
-
-                def __set(s, n):
-                    if self.space:
-                        assert self.space.contains(n[0])
-                    assert len(s[actual_idx]) == len(n)
-
-                    if isinstance(s, tuple):
-                        return_tuple = list(s)
-                        return_tuple[actual_idx] = n
-                        s = tuple(return_tuple)
-                    else:
-                        s[actual_idx] = n
-
-                graph_space_utils.map_structure(__set, self.data, new_data)
+            if self.finalized and not isinstance(self.data, np.ndarray):
+                self.data = graph_space_utils.map_structure(
+                    lambda data, row: _replace_rows(data, actual_idx, row),
+                    self.data,
+                    new_data,
+                )
             else:
                 self.data[actual_idx] = new_data
         except IndexError:
@@ -860,38 +835,31 @@ class InfiniteLookbackBuffer:
         else:
             stop = self.lookback + stop
 
-        fill_left_count = fill_right_count = 0
-        # Both start and stop are on left side.
-        if start < 0 and stop < 0:
-            fill_left_count = abs(start - stop)
-            fill_right_count = 0
-            start = stop = 0
-        # Both start and stop are on right side.
-        elif start >= len_self_plus_lookback and stop >= len_self_plus_lookback:
-            fill_right_count = abs(start - stop)
-            fill_left_count = 0
-            start = stop = len_self_plus_lookback
-        # Set to 0 (beginning of actual episode) if result is a negative index.
-        elif start < 0:
-            fill_left_count = -start
-            start = 0
-        elif stop >= len_self_plus_lookback:
-            fill_right_count = stop - len_self_plus_lookback
-            stop = len_self_plus_lookback
-        # Only `stop` might be < 0, when slice has negative step and start is > 0.
-        elif stop < 0:
-            if start >= len_self_plus_lookback:
-                fill_left_count = start - len_self_plus_lookback + 1
-                start = len_self_plus_lookback - 1
-            fill_right_count = -stop - 1
-            stop = -LARGE_INTEGER
+        step = 1 if slice_.step is None else slice_.step
+        requested = range(start, stop, step)
+        count = len(requested)
+        limit = len_self_plus_lookback
+        if not count and step == 1:
+            # Retain the existing fill behavior of reversed, disjoint ranges.
+            if start < 0 and stop < 0:
+                return slice(0, 0), 0, start - stop, 0
+            if start >= limit and stop >= limit:
+                return slice(0, 0), 0, 0, start - stop
 
-        assert start >= 0 and (stop >= 0 or stop == -LARGE_INTEGER), (start, stop)
-
-        step = slice_.step if slice_.step is not None else 1
-        slice_ = slice(start, stop, step)
-        slice_len = max(0, (stop - start + (step - (1 if step > 0 else -1))) // step)
-        return slice_, slice_len, fill_left_count, fill_right_count
+        # Clip in the time axis without changing the phase of a stepped slice.
+        if step > 0:
+            first = min(count, max(0, (-start + step - 1) // step))
+            end = min(count, max(0, (limit - start + step - 1) // step))
+        else:
+            first = min(count, max(0, (start - limit) // -step + 1))
+            end = min(count, max(0, start // -step + 1))
+        if first == end:
+            clipped = slice(0, 0)
+        else:
+            clipped = slice(start + first * step, start + end * step, step)
+            if step < 0 and clipped.stop < 0:
+                clipped = slice(clipped.start, None, step)
+        return clipped, end - first, first, count - end
 
     def _one_hot(self, data, space_struct):
         if space_struct is None:

@@ -5,8 +5,11 @@ import numpy as np
 import pytest
 
 from ray.rllib.env.utils.infinite_lookback_buffer import InfiniteLookbackBuffer
+from ray.rllib.utils.numpy import convert_to_numpy
+from ray.rllib.utils.spaces.ragged import RaggedArray, RaggedBatch
 from ray.rllib.utils.spaces.space_utils import batch, get_dummy_batch_for_space
 from ray.rllib.utils.test_utils import check
+from ray.rllib.utils.torch_utils import convert_to_torch_tensor
 
 
 class TestInfiniteLookbackBuffer(unittest.TestCase):
@@ -644,6 +647,115 @@ def test_get_set_state(space):
 
     for _ in range(3):
         buffer.append(space.sample())
+
+
+@pytest.mark.parametrize("dtype,start", [(np.int64, 2**54), (np.uint64, 2**63 + 7)])
+def test_finalized_ragged_lookback_fill_and_replace(dtype, start):
+    space = gym.spaces.Sequence(
+        gym.spaces.Box(0, np.iinfo(dtype).max, shape=(1,), dtype=dtype), stack=True
+    )
+
+    def row(*values):
+        return np.asarray(values, dtype=dtype).reshape(-1, 1)
+
+    buffer = InfiniteLookbackBuffer(
+        RaggedBatch([row(start), row(), row(start + 1, start + 2)]),
+        lookback=1,
+        space=space,
+    )
+
+    def check_rows(actual, expected):
+        assert isinstance(actual, RaggedBatch)
+        assert [item.dtype for item in actual] == [dtype] * len(expected)
+        assert [item.tolist() for item in actual] == [
+            [[value] for value in item] for item in expected
+        ]
+
+    check_rows(
+        buffer.get(slice(-2, 3), neg_index_as_lookback=True, fill=start + 4),
+        [[start + 4], [start], [], [start + 1, start + 2], [start + 4]],
+    )
+    check_rows(
+        buffer.get(slice(-3, 3, 2), neg_index_as_lookback=True, fill=0),
+        [[0], [start], [start + 1, start + 2]],
+    )
+    check_rows(
+        buffer.get(slice(3, -3, -2), neg_index_as_lookback=True, fill=0),
+        [[0], [start + 1, start + 2], [start]],
+    )
+    check_rows(buffer.get(slice(9, 11), fill=0), [[0], [0]])
+    check_rows(
+        buffer.get([-2, 0, 9], neg_index_as_lookback=True, fill=0), [[0], [], [0]]
+    )
+    assert isinstance(buffer.get(9, fill=0), RaggedArray)
+    check_rows(buffer.get([]), [])
+
+    buffer.set(row(start + 5, start + 6), at_indices=0)
+    buffer.set(RaggedBatch([row(), row(start + 7)]), at_indices=slice(0, 2))
+    buffer.set(
+        [row(start + 8), row(), row(start + 9)],
+        at_indices=slice(1, -2, -1),
+        neg_index_as_lookback=True,
+    )
+    check_rows(buffer.data, [[start + 9], [], [start + 8]])
+    with pytest.raises(IndexError):
+        buffer.set([row(), row(start + 11)], at_indices=slice(0, 1))
+    with pytest.raises(IndexError):
+        buffer.set([row(start + 11), row()], at_indices=[0, 99])
+    check_rows(buffer.data, [[start + 9], [], [start + 8]])
+
+    buffer.extend([row(), row(start + 12, start + 13)])
+    buffer.extend([])
+    assert buffer.lookback == 1 and len(buffer) == 4
+    expected = [[], [start + 8], [], [start + 12, start + 13]]
+    check_rows(buffer.get(), expected)
+    check_rows(convert_to_numpy(convert_to_torch_tensor(buffer.get())), expected)
+
+
+def test_finalized_nested_ragged_rows():
+    sequence = gym.spaces.Sequence(
+        gym.spaces.Box(-100, 100, shape=(), dtype=np.int16), stack=True
+    )
+    space = gym.spaces.Dict(pair=gym.spaces.Tuple((sequence, gym.spaces.Discrete(8))))
+
+    def sample(values, counter):
+        return {"pair": (np.asarray(values, dtype=np.int16), counter)}
+
+    buffer = InfiniteLookbackBuffer(
+        data={"pair": (RaggedBatch([sample([1], 1)["pair"][0]]), np.array([1]))},
+        space=space,
+    )
+    buffer.extend([sample([], 2), sample([3, 4], 3)])
+    buffer.set([sample([6, 7, 8], 4), sample([], 5)], at_indices=slice(1, 3))
+    buffer.set(
+        {"pair": (RaggedBatch([sample([], 0)["pair"][0]]), np.array([6]))},
+        at_indices=[0],
+    )
+    rows, counters = buffer.get(slice(-4, 4), fill=0)["pair"]
+    assert isinstance(rows, RaggedBatch)
+    assert [row.tolist() for row in rows] == [[0], [], [6, 7, 8], [], [0]]
+    np.testing.assert_array_equal(counters, [0, 6, 4, 5, 0])
+    assert buffer.get(3, _add_last_ts_value=sample([9, 10], 7))["pair"][0].tolist() == [
+        9,
+        10,
+    ]
+    assert len(buffer) == 3
+
+
+def test_finalized_graph_lookback_retains_tuple_batches():
+    space = gym.spaces.Graph(
+        node_space=gym.spaces.Box(-1, 1, shape=(1,)),
+        edge_space=gym.spaces.Box(-1, 1, shape=(1,)),
+    )
+    first, second, third = (space.sample(num_nodes=n) for n in (2, 3, 4))
+    buffer = InfiniteLookbackBuffer([first, second], lookback=1, space=space)
+    buffer.finalize()
+    buffer.extend([third])
+    assert buffer.get(-1, neg_index_as_lookback=True)[0] is first
+    filled = buffer.get(slice(-2, 3), neg_index_as_lookback=True, fill=0.0)
+    assert isinstance(filled, tuple) and len(filled) == 5
+    assert filled[1] is first and filled[2] is second and filled[3] is third
+    assert all(isinstance(graph, gym.spaces.GraphInstance) for graph in filled)
 
 
 if __name__ == "__main__":
