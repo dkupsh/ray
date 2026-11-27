@@ -4,6 +4,7 @@ import gymnasium as gym
 import numpy as np
 import pytest
 
+from ray.rllib.env.single_agent_episode import SingleAgentEpisode
 from ray.rllib.env.utils.infinite_lookback_buffer import InfiniteLookbackBuffer
 from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.spaces.ragged import RaggedArray, RaggedBatch
@@ -756,6 +757,42 @@ def test_finalized_graph_lookback_retains_tuple_batches():
     assert isinstance(filled, tuple) and len(filled) == 5
     assert filled[1] is first and filled[2] is second and filled[3] is third
     assert all(isinstance(graph, gym.spaces.GraphInstance) for graph in filled)
+
+
+@pytest.mark.parametrize("dtype,value", [(np.uint64, 2**63 + 7), (np.int16, 7)])
+@pytest.mark.parametrize("vector", [False, True])
+def test_spaceless_nested_episode_fill(dtype, value, vector):
+    fixed = np.array([value, value + 1], dtype=dtype) if vector else dtype(value)
+    episode = SingleAgentEpisode(
+        observations=[0, 1],
+        actions=[0],
+        rewards=[0.0],
+        len_lookback_buffer=0,
+        extra_model_outputs={
+            "mixed": [
+                {
+                    "ragged": np.array([], dtype=dtype).view(RaggedArray),
+                    "fixed": fixed,
+                }
+            ]
+        },
+    ).to_numpy()
+    for indices, positions in [(slice(-2, 2), [None, 0, None]), ([0, 1], [0, None])]:
+        actual = episode.get_extra_model_outputs("mixed", indices, fill=0)
+        assert actual["fixed"].dtype == dtype
+        assert actual["fixed"].shape == (len(positions), *((2,) if vector else ()))
+        for row, position in zip(actual["fixed"], positions):
+            expected = (
+                fixed if position == 0 else np.zeros(np.shape(fixed), dtype=dtype)
+            )
+            assert np.asarray(row).tolist() == np.asarray(expected).tolist()
+        assert all(row.dtype == dtype for row in actual["ragged"])
+    filled = episode.get_extra_model_outputs("mixed", 1, fill=0)["fixed"]
+    assert np.asarray(filled).dtype == dtype
+    assert np.shape(filled) == np.shape(fixed)
+    assert (
+        np.asarray(filled).tolist() == np.zeros(np.shape(fixed), dtype=dtype).tolist()
+    )
 
 
 if __name__ == "__main__":

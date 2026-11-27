@@ -506,9 +506,11 @@ class InfiniteLookbackBuffer:
                 dtype = data[0].dtype if len(data) else None
                 row = np.full(shape, fill, dtype=dtype).view(RaggedArray)
                 return RaggedBatch([row] * batch_size) if batch_size else row
-            if not batch_size:
-                return fill
-            return np.full((batch_size, *np.shape(data)[1:]), fill)
+            array = np.asarray(data)
+            shape = array.shape[1:]
+            if batch_size:
+                shape = (batch_size, *shape)
+            return np.full(shape, fill, dtype=array.dtype)
 
         return graph_space_utils.map_structure(_fill_leaf, self.data)
 
