@@ -17,6 +17,7 @@ from ray.rllib.core.learner.torch.torch_learner import TorchLearner
 from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.framework import try_import_torch
+from ray.rllib.utils.numpy import SMALL_NUMBER
 from ray.rllib.utils.torch_utils import explained_variance
 from ray.rllib.utils.typing import ModuleID, TensorType
 
@@ -26,11 +27,49 @@ torch, nn = try_import_torch()
 logger = logging.getLogger(__name__)
 
 
+def _value_moments(targets, values, mask=None):
+    """Row count and the first two moments of the targets and residuals.
+
+    With a loss mask, only the rows that enter the loss count, so the summed
+    moments do not depend on which micro-batch holds the other rows.
+    """
+    with torch.no_grad():
+        targets = targets.reshape(-1).double()
+        residuals = targets - values.reshape(-1).double()
+        if mask is not None:
+            # A recurrent batch's mask has the same [batch, time] layout.
+            mask = mask.reshape(-1)
+            targets, residuals = targets[mask], residuals[mask]
+        return torch.stack(
+            [
+                targets.new_tensor(targets.numel()),
+                targets.sum(),
+                targets.square().sum(),
+                residuals.sum(),
+                residuals.square().sum(),
+            ]
+        )
+
+
+def _explained_variance_from_moments(moments):
+    """`explained_variance()` of all rows whose moments were summed."""
+    count, target_sum, target_squares, residual_sum, residual_squares = moments
+    target_var = (target_squares - target_sum.square() / count) / (count - 1)
+    residual_var = (residual_squares - residual_sum.square() / count) / (count - 1)
+    explained = 1 - residual_var / (target_var + SMALL_NUMBER)
+    return torch.clamp(explained, min=-1.0).float()
+
+
 class PPOTorchLearner(PPOLearner, TorchLearner):
     """Implements torch-specific PPO loss logic on top of PPOLearner.
 
     This class implements the ppo loss under `self.compute_loss_for_module()`.
     """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # Summed value-fit moments of the minibatch being accumulated.
+        self._value_moments = {}
 
     @override(TorchLearner)
     def compute_loss_for_module(
@@ -125,23 +164,49 @@ class PPOTorchLearner(PPOLearner, TorchLearner):
             total_loss += self.curr_kl_coeffs_per_module[module_id] * mean_kl_loss
 
         # Log important loss stats.
-        self.metrics.log_dict(
+        # <- single items (should not be mean/ema-reduced over time).
+        self.log_row_means(
+            module_id,
             {
                 POLICY_LOSS_KEY: -possibly_masked_mean(surrogate_loss),
                 VF_LOSS_KEY: mean_vf_loss,
                 LEARNER_RESULTS_VF_LOSS_UNCLIPPED_KEY: mean_vf_unclipped_loss,
-                LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY: explained_variance(
-                    batch[Postprocessing.VALUE_TARGETS], value_fn_out
-                ),
                 ENTROPY_KEY: mean_entropy,
                 LEARNER_RESULTS_KL_KEY: mean_kl_loss,
             },
-            key=module_id,
-            # <- single items (should not be mean/ema-reduced over time).
-            window=1,
         )
+        if self.accumulates_gradients():
+            # A micro-batch's explained variance is not a row mean. Sum the
+            # value fit's moments over the loss rows and log the minibatch's
+            # explained variance once its gradients are postprocessed.
+            self._value_moments[module_id] = self._value_moments.get(
+                module_id, 0
+            ) + _value_moments(
+                batch[Postprocessing.VALUE_TARGETS],
+                value_fn_out,
+                batch.get(Columns.LOSS_MASK),
+            )
+        else:
+            self.metrics.log_value(
+                (module_id, LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY),
+                explained_variance(batch[Postprocessing.VALUE_TARGETS], value_fn_out),
+                window=1,
+            )
         # Return the total loss.
         return total_loss
+
+    @override(TorchLearner)
+    def postprocess_gradients_for_module(self, *, module_id, config=None, **kwargs):
+        moments = self._value_moments.pop(module_id, None)
+        if moments is not None:
+            self.metrics.log_value(
+                (module_id, LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY),
+                _explained_variance_from_moments(moments),
+                window=1,
+            )
+        return super().postprocess_gradients_for_module(
+            module_id=module_id, config=config, **kwargs
+        )
 
     @override(PPOLearner)
     def _update_module_kl_coeff(

@@ -12,6 +12,8 @@ from typing import (
     Tuple,
 )
 
+import tree  # pip install dm_tree
+
 from ray.rllib.algorithms.algorithm_config import (
     AlgorithmConfig,
     TorchCompileWhatToCompile,
@@ -38,6 +40,10 @@ from ray.rllib.utils.annotations import (
     override,
 )
 from ray.rllib.utils.framework import get_device, try_import_torch
+from ray.rllib.utils.minibatch_utils import (
+    MiniBatchCyclicIterator,
+    MiniBatchDummyIterator,
+)
 from ray.rllib.utils.metrics import (
     ALL_MODULES,
     DIFF_NUM_GRAD_UPDATES_VS_SAMPLER_POLICY,
@@ -46,6 +52,8 @@ from ray.rllib.utils.metrics import (
     WEIGHTS_SEQ_NO,
 )
 from ray.rllib.utils.numpy import convert_to_numpy
+from ray.rllib.utils.spaces import graph_space_utils
+from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.rllib.utils.torch_utils import convert_to_torch_tensor
 from ray.rllib.utils.typing import (
     ModuleID,
@@ -61,6 +69,18 @@ if TYPE_CHECKING:
     from ray.rllib.algorithms.algorithm_config import AlgorithmConfig
 
 torch, nn = try_import_torch()
+
+
+def _require_learner_reduction(ddp_modules) -> None:
+    # Gradient accumulation reduces gradients and broadcasts buffers itself, so
+    # DDP's communication hooks would not run.
+    for module in ddp_modules:
+        if module._comm_hooks or hasattr(module, "buffer_hook"):
+            raise ValueError(
+                "A Learner that accumulates gradients reduces gradients and "
+                "broadcasts buffers itself and does not apply DDP communication "
+                "hooks. Remove the hook, or do not accumulate gradients."
+            )
 logger = logging.getLogger(__name__)
 
 
@@ -149,6 +169,9 @@ class TorchLearner(Learner):
         #    group.update(), so somehow, there is still a race condition
         #    possible (learner, which performs the reduce() and learner thread, which
         #    performs the logging of tensors into metrics logger).
+        if self.accumulates_gradients():
+            return self._accumulated_update(batch)
+
         self._compute_off_policyness(batch)
 
         fwd_out = self.module.forward_train(batch)
@@ -166,13 +189,184 @@ class TorchLearner(Learner):
 
         return fwd_out, loss_per_module, {}
 
+    def _accumulated_update(self, batch):
+        # Collectives run only here, at the same points on every Learner. See
+        # `Learner.micro_batches()`.
+        distributed = self.config.num_learners > 1
+        ddp_modules = [
+            module
+            for module in self.module.values()
+            if isinstance(module, nn.parallel.DistributedDataParallel)
+        ]
+        self._compute_off_policyness(batch)
+        micro_batches = self._weighted_micro_batches(batch)
+        sums = self.minibatch_sums()
+        if distributed:
+            _require_learner_reduction(ddp_modules)
+            for tensor in sums:
+                torch.distributed.all_reduce(tensor)
+            self._broadcast_buffers(ddp_modules)
+
+        fwd_out, loss_per_module, gradients = self._accumulate_gradients(
+            micro_batches, ddp_modules
+        )
+        sums = self.accumulated_sums()
+        if distributed:
+            gradients = self._reduce_gradients(ddp_modules, sums)
+
+        postprocessed_gradients = self.postprocess_gradients(gradients)
+        self.apply_gradients(postprocessed_gradients)
+        return fwd_out, loss_per_module, {}
+
+    @override(Learner)
+    def _create_iterator_if_necessary(self, **kwargs):
+        batch_iter = super()._create_iterator_if_necessary(**kwargs)
+        counted = isinstance(
+            batch_iter, (MiniBatchCyclicIterator, MiniBatchDummyIterator)
+        )
+        # A Learner whose modules are all filtered out holds no minibatches.
+        # Other Learners keep upstream's updates, which may reach only some
+        # Learners and run no collective of their own.
+        if (
+            self.accumulates_gradients()
+            and self.config.num_learners > 1
+            and (counted or batch_iter == {})
+        ):
+            # Every accumulating Learner must compute the same number of
+            # minibatches, or one finishes its update while its peers wait at
+            # a collective.
+            count = batch_iter.num_minibatches if counted else 0
+            counts = torch.tensor([count, -count], device=self._device)
+            torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.MAX)
+            most, fewest = counts[0].item(), -counts[1].item()
+            if most != fewest:
+                raise ValueError(
+                    f"Learners hold between {fewest} and {most} minibatches for this "
+                    "update. Each Learner must compute the same number of minibatches."
+                )
+        return batch_iter
+
+    def _on_device(self, batch):
+        # Copy the tensors of a micro-batch left on the host to this Learner's
+        # device. A batch already there passes unchanged.
+        def leaves(value):
+            return value if isinstance(value, RaggedBatch) else (value,)
+
+        if all(
+            item.device == self._device
+            for leaf in tree.flatten(batch)
+            for item in leaves(leaf)
+            if torch.is_tensor(item)
+        ):
+            return batch
+
+        def move(value):
+            if isinstance(value, RaggedBatch):
+                return value.map(lambda row: row.to(self._device))
+            return value.to(self._device) if torch.is_tensor(value) else value
+
+        return {
+            module_id: graph_space_utils.map_structure(move, dict(module_batch))
+            for module_id, module_batch in batch.items()
+        }
+
+    def _accumulate_gradients(self, micro_batches, ddp_modules):
+        loss_per_module = defaultdict(float)
+        fwd_out = gradients = None
+        self._pending_row_means = {}
+        try:
+            with contextlib.ExitStack() as stack:
+                # DDP neither reduces gradients nor broadcasts buffers here. The
+                # number of micro-batches can differ between Learners.
+                for module in ddp_modules:
+                    stack.enter_context(module.no_sync())
+                for index, (micro_batch, weights) in enumerate(micro_batches):
+                    self.micro_batch_weights = weights
+                    try:
+                        device_batch = self._on_device(micro_batch)
+                        fwd_out = self.module.forward_train(device_batch)
+                        losses = self.compute_losses(
+                            fwd_out=fwd_out, batch=device_batch
+                        )
+                        losses = {
+                            mid: loss * weights[mid] for mid, loss in losses.items()
+                        }
+                        gradients = self.compute_gradients(losses, accumulate=index > 0)
+                    except Exception as error:
+                        raise self.micro_batch_error(error, micro_batch) from error
+                    for mid, loss in losses.items():
+                        loss_per_module[mid] = loss_per_module[mid] + loss.detach()
+            for mid, values in self._pending_row_means.items():
+                self.metrics.log_dict(values, key=mid, window=1)
+        finally:
+            self._pending_row_means = None
+            self.micro_batch_weights = {}
+        return fwd_out, dict(loss_per_module), gradients
+
+    def _broadcast_buffers(self, ddp_modules):
+        # Once per minibatch, in module order, as DDP would before the first
+        # forward pass after a gradient reduction. Like DDP, skip the buffers it
+        # ignores and honor its `broadcast_buffers` setting.
+        with torch.no_grad():
+            for module in ddp_modules:
+                if module.broadcast_buffers:
+                    for name, buffer in module.module.named_buffers():
+                        if name not in module.parameters_to_ignore:
+                            torch.distributed.broadcast(
+                                buffer, src=0, group=module.process_group
+                            )
+                module.require_forward_param_sync = False
+
+    def _reduce_gradients(self, ddp_modules, sums):
+        # Average the summed gradients across Learners, as DDP would. A parameter
+        # without a gradient on every Learner keeps none. Sum the Learner's
+        # accumulated tensors.
+        world_size = torch.distributed.get_world_size()
+        for tensor in sums:
+            torch.distributed.all_reduce(tensor)
+        for module in ddp_modules:
+            params = [
+                param
+                for name, param in module.module.named_parameters()
+                if param.requires_grad and name not in module.parameters_to_ignore
+            ]
+            present = torch.tensor(
+                [param.grad is not None for param in params],
+                dtype=torch.int32,
+                device=self._device,
+            )
+            torch.distributed.all_reduce(
+                present, op=torch.distributed.ReduceOp.MAX, group=module.process_group
+            )
+            reduced = [param for param, has in zip(params, present.tolist()) if has]
+            for dtype in dict.fromkeys(param.dtype for param in reduced):
+                group = [param for param in reduced if param.dtype == dtype]
+                flat = torch.cat(
+                    [
+                        param.grad.reshape(-1)
+                        if param.grad is not None
+                        else param.new_zeros(param.numel())
+                        for param in group
+                    ]
+                )
+                torch.distributed.all_reduce(flat, group=module.process_group)
+                flat.div_(world_size)
+                for param, values in zip(group, flat.split([p.numel() for p in group])):
+                    param.grad = values.view_as(param)
+        return {pid: param.grad for pid, param in self._params.items()}
+
     @override(Learner)
     def compute_gradients(
-        self, loss_per_module: Dict[ModuleID, TensorType], **kwargs
+        self,
+        loss_per_module: Dict[ModuleID, TensorType],
+        *,
+        accumulate: bool = False,
+        **kwargs,
     ) -> ParamDict:
-        for optim in self._optimizer_parameters:
-            # `set_to_none=True` is a faster way to zero out the gradients.
-            optim.zero_grad(set_to_none=True)
+        if not accumulate:
+            for optim in self._optimizer_parameters:
+                # `set_to_none=True` is a faster way to zero out the gradients.
+                optim.zero_grad(set_to_none=True)
 
         if self._grad_scalers is not None:
             total_loss = sum(

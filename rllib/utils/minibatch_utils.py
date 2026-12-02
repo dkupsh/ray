@@ -83,6 +83,23 @@ class MiniBatchCyclicIterator(MiniBatchIteratorBase):
         self._minibatch_count = 0
         self._num_total_minibatches = num_total_minibatches
 
+    @property
+    def num_minibatches(self) -> int:
+        """The number of minibatches this iterator yields."""
+        if self._num_total_minibatches > 0:
+            return self._num_total_minibatches
+        counts = []
+        for module_batch in self._batch.policy_batches.values():
+            if module_batch._slice_seq_lens_in_B:
+                rows = len(module_batch[SampleBatch.SEQ_LENS])
+                step = int(rows * (self._minibatch_size / len(module_batch)))
+            else:
+                rows, step = len(module_batch), self._minibatch_size
+            # A module covers an epoch with each `rows` rows it passes, so it
+            # covers `num_epochs` after `ceil(num_epochs * rows / step)` steps.
+            counts.append(-(-self._num_epochs * rows // step))
+        return max(counts)
+
     def __iter__(self):
         while (
             # Make sure each item in the total batch gets at least iterated over
@@ -183,6 +200,11 @@ class MiniBatchDummyIterator(MiniBatchIteratorBase):
     def __init__(self, batch: MultiAgentBatch, **kwargs):
         super().__init__(batch, **kwargs)
         self._batch = batch
+
+    @property
+    def num_minibatches(self) -> int:
+        """The number of minibatches this iterator yields."""
+        return 1
 
     def __iter__(self):
         yield self._batch

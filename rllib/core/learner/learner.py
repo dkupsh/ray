@@ -32,6 +32,7 @@ from ray.rllib.core import (
     COMPONENT_RL_MODULE,
     DEFAULT_MODULE_ID,
 )
+from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.core.rl_module import validate_module_id
 from ray.rllib.core.rl_module.apis import SelfSupervisedLossAPI
@@ -256,6 +257,11 @@ class Learner(Checkpointable):
         # The actual MultiRLModule used by this Learner.
         self._module: Optional[MultiRLModule] = None
         self._weights_seq_no = 0
+        # Each module's loss weight in the micro-batch being computed. See
+        # `micro_batches()`.
+        self.micro_batch_weights: Dict[ModuleID, float] = {}
+        # Weighted sums of row means while a minibatch accumulates.
+        self._pending_row_means: Optional[Dict[ModuleID, Dict[str, Any]]] = None
         # Our Learner connector pipeline.
         self._learner_connector: Optional[LearnerConnectorPipeline] = None
         # These are set for properly applying optimizers and adding or removing modules.
@@ -328,6 +334,25 @@ class Learner(Checkpointable):
         if self._is_built:
             logger.debug("Learner already built. Skipping build.")
             return
+
+        # The hook is overridden when a class other than Learner defines it
+        # first. Skip the subclass Ray creates for an actor: it rebinds every
+        # inherited method to a tracing wrapper. The check trusts Ray's private
+        # `__ray_actor_class__` marker, so a class that defines it itself
+        # bypasses the check. Conversely, Ray traces a class derived from one
+        # that its private `_modify_class` helper returned without that
+        # marker in the derived class, so the check refuses it.
+        owner = next(
+            cls
+            for cls in type(self).__mro__
+            if "micro_batches" in vars(cls) and "__ray_actor_class__" not in vars(cls)
+        )
+        if owner is not Learner and not self.accumulates_gradients():
+            raise ValueError(
+                f"{type(self).__name__} overrides `micro_batches()` but its "
+                "`accumulates_gradients()` returns False! A Learner computes "
+                "micro-batches only when `accumulates_gradients()` returns True."
+            )
 
         # Build learner connector pipeline used on this Learner worker.
         self._learner_connector = None
@@ -511,7 +536,11 @@ class Learner(Checkpointable):
     @OverrideToImplementCustomLogic
     @abc.abstractmethod
     def compute_gradients(
-        self, loss_per_module: Dict[ModuleID, TensorType], **kwargs
+        self,
+        loss_per_module: Dict[ModuleID, TensorType],
+        *,
+        accumulate: bool = False,
+        **kwargs,
     ) -> ParamDict:
         """Computes the gradients based on the given losses.
 
@@ -520,6 +549,8 @@ class Learner(Checkpointable):
                 terms, computed by the individual `compute_loss_for_module()` calls.
                 The overall total loss (sum of loss terms over all modules) is stored
                 under `loss_per_module[ALL_MODULES]`.
+            accumulate: Whether to add these gradients to those of the preceding
+                micro-batches of the same minibatch, instead of replacing them.
             **kwargs: Forward compatibility kwargs.
 
         Returns:
@@ -1031,6 +1062,147 @@ class Learner(Checkpointable):
             :py:class:`~ray.rllib.utils.metrics.metrics_logger.MetricsLogger` for more
             information.
         """
+
+    @OverrideToImplementCustomLogic
+    def micro_batches(self, batch: Dict[ModuleID, Any]) -> List[Dict[ModuleID, Any]]:
+        """Splits one minibatch into micro-batches whose gradients accumulate.
+
+        A Learner whose `accumulates_gradients()` returns True computes every
+        minibatch through gradient accumulation, and only such a Learner may
+        override this method. It runs the forward pass, the losses, and the
+        backward pass of each micro-batch in turn and sums their gradients. It
+        then postprocesses and applies the gradients once, as for an undivided
+        minibatch. Override this to bound the memory of one training step, for
+        example by the size of each row. The Learner copies each micro-batch to
+        `self.device` just before computing it, so a minibatch that the learner
+        connector left on the host never resides on the device as a whole.
+
+        Each module's loss in a micro-batch is weighted by that micro-batch's share
+        of the module's loss rows: the `Columns.LOSS_MASK` rows, or every row without
+        a mask. A loss that is a mean over its batch's loss rows therefore accumulates
+        to the minibatch loss. `self.micro_batch_weights` holds these weights while a
+        micro-batch is computed. A module entry without loss rows is skipped, unless
+        the module has no loss rows in any micro-batch. Metrics logged through
+        `log_row_means()` combine over the micro-batches with the same weights.
+
+        Distributed Learners may split their minibatches into different numbers of
+        micro-batches. Under accumulation, the Learner broadcasts module buffers
+        and reduces gradients itself, once per minibatch and in module order. Like
+        DDP, it skips the parameters and buffers DDP ignores and honors DDP's
+        `broadcast_buffers` setting. It refuses DDP communication hooks, which it
+        would not apply.
+
+        Distributed Learners run collectives at fixed points of the update: the
+        overriding Learner's hooks must not run collectives themselves, and send
+        values to sum across Learners through `minibatch_sums()` and
+        `accumulated_sums()`. The LearnerGroup fails the whole group on the first
+        Learner failure; see `micro_batch_error()`.
+
+        Args:
+            batch: The minibatch, mapping module IDs to their rows.
+
+        Returns:
+            The micro-batches in computation order, each mapping module IDs to rows.
+        """
+        return [batch]
+
+    @OverrideToImplementCustomLogic
+    def micro_batch_error(
+        self, error: Exception, micro_batch: Dict[ModuleID, Any]
+    ) -> Exception:
+        """Returns the error to raise for a micro-batch that failed.
+
+        The LearnerGroup raises the returned error from the failing Learner, so
+        it should describe the failed micro-batch. The default returns `error`
+        with a note on the micro-batch's rows.
+
+        Args:
+            error: The error raised while computing the micro-batch.
+            micro_batch: The failed micro-batch, mapping module IDs to rows.
+        """
+        rows = {
+            mid: len(tree.flatten(module_batch[Columns.OBS])[0])
+            for mid, module_batch in micro_batch.items()
+        }
+        error.add_note(f"in a micro-batch with rows per module {rows}")
+        return error
+
+    @OverrideToImplementCustomLogic
+    def minibatch_sums(self) -> List[TensorType]:
+        """Returns tensors to sum across Learners before the first micro-batch.
+
+        The Learner calls this after `micro_batches()` and sums the returned
+        tensors in place across distributed Learners before computing any
+        micro-batch. Under accumulation, use it for minibatch-wide counts.
+        """
+        return []
+
+    @OverrideToImplementCustomLogic
+    def accumulated_sums(self) -> List[TensorType]:
+        """Returns tensors to sum across Learners after the last micro-batch.
+
+        The Learner calls this after the last micro-batch and after logging the
+        row-mean metrics, and sums the returned tensors in place across
+        distributed Learners together with the gradients, before
+        postprocessing them.
+        """
+        return []
+
+    @classmethod
+    @OverrideToImplementCustomLogic
+    def accumulates_gradients(cls) -> bool:
+        """Whether this Learner computes minibatches through `micro_batches()`.
+
+        Override this to return True in a Learner that overrides
+        `micro_batches()`. A Learner that overrides `micro_batches()` without
+        this declaration fails to build.
+        """
+        return False
+
+    def log_row_means(self, module_id: ModuleID, values: Dict[str, Any]) -> None:
+        """Logs means over a batch's loss rows as single items of the minibatch.
+
+        Under gradient accumulation, each value is weighted by its micro-batch's
+        `micro_batch_weights` share, and the sum is logged once per minibatch.
+        Only means over the batch's loss rows combine this way.
+        """
+        if self._pending_row_means is None:
+            self.metrics.log_dict(values, key=module_id, window=1)
+            return
+        weight = self.micro_batch_weights[module_id]
+        pending = self._pending_row_means.setdefault(module_id, {})
+        for name, value in values.items():
+            pending[name] = pending.get(name, 0.0) + weight * value
+
+    def _weighted_micro_batches(
+        self, batch: Dict[ModuleID, Any]
+    ) -> List[Tuple[Dict[ModuleID, Any], Dict[ModuleID, float]]]:
+        def loss_rows(module_batch):
+            if Columns.LOSS_MASK in module_batch:
+                return int(module_batch[Columns.LOSS_MASK].sum())
+            return len(tree.flatten(module_batch[Columns.OBS])[0])
+
+        parts = self.micro_batches(batch)
+        counts = [
+            {mid: loss_rows(rows) for mid, rows in part.items()} for part in parts
+        ]
+        totals = defaultdict(int)
+        for count in counts:
+            for mid, rows in count.items():
+                totals[mid] += rows
+        weighted, placed = [], set()
+        for part, count in zip(parts, counts):
+            kept = {}
+            # Visit modules in the Learner's order, the same on every Learner.
+            for mid in (mid for mid in self.module.keys() if mid in part):
+                if count[mid]:
+                    kept[mid] = count[mid] / totals[mid]
+                elif not totals[mid] and mid not in placed:
+                    kept[mid] = 1.0
+                placed.add(mid)
+            if kept:
+                weighted.append(({mid: part[mid] for mid in kept}, kept))
+        return weighted
 
     @OverrideToImplementCustomLogic
     def update(
