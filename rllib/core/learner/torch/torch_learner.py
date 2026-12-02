@@ -553,11 +553,17 @@ class TorchLearner(Learner):
                 # Only convert per-parameter optimizer buffers (exp_avg, exp_avg_sq,
                 # step, etc.) to tensors on the learner device.
                 optimizer_state = state_dict["state"]
+                # Clone the buffers: on a CPU device, the conversion shares the
+                # state's arrays, which other Learners or a read-only object
+                # store may hold, and the optimizer updates its buffers in
+                # place.
                 loaded_state = {
                     **optimizer_state,
-                    "state": convert_to_torch_tensor(
-                        optimizer_state["state"],
-                        device=self._device,
+                    "state": tree.map_structure(
+                        lambda value: None if value is None else value.clone(),
+                        convert_to_torch_tensor(
+                            optimizer_state["state"], device=self._device
+                        ),
                     ),
                 }
                 self._named_optimizers[name].load_state_dict(loaded_state)
