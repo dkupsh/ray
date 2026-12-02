@@ -374,6 +374,7 @@ class AlgorithmConfig(_Config):
         self.num_gpus_per_learner = 0
         self.num_cpus_per_learner = "auto"
         self.custom_resources_per_learner = {}
+        self.learner_collective_timeout_s = None
         self.num_aggregator_actors_per_learner = 0
         self.max_requests_in_flight_per_aggregator_actor = 3
         self.local_gpu_idx = 0
@@ -2320,6 +2321,7 @@ class AlgorithmConfig(_Config):
         num_cpus_per_learner: Optional[Union[str, float, int]] = NotProvided,
         num_gpus_per_learner: Optional[Union[float, int]] = NotProvided,
         custom_resources_per_learner: Optional[Dict[str, float]] = NotProvided,
+        learner_collective_timeout_s: Optional[int] = NotProvided,
         num_aggregator_actors_per_learner: Optional[int] = NotProvided,
         max_requests_in_flight_per_aggregator_actor: Optional[float] = NotProvided,
         local_gpu_idx: Optional[int] = NotProvided,
@@ -2360,6 +2362,11 @@ class AlgorithmConfig(_Config):
                 nodes via custom resource labels. Note: do NOT put ``"CPU"``
                 or ``"GPU"`` in here -- use ``num_cpus_per_learner`` and
                 ``num_gpus_per_learner`` instead.
+            learner_collective_timeout_s: The timeout, in seconds, of the collective
+                operations between remote Learner workers, or None for Ray Train's
+                default. A Learner that waits longer than this at a collective
+                fails. Set it above the longest time any Learner can spend between
+                two collectives, such as the computation of one minibatch.
             num_aggregator_actors_per_learner: The number of aggregator actors per
                 Learner (if num_learners=0, one local learner is created). Must be at
                 least 1. Aggregator actors perform the task of a) converting episodes
@@ -2427,6 +2434,8 @@ class AlgorithmConfig(_Config):
                     f"{custom_resources_per_learner}"
                 )
             self.custom_resources_per_learner = custom_resources_per_learner
+        if learner_collective_timeout_s is not NotProvided:
+            self.learner_collective_timeout_s = learner_collective_timeout_s
         if num_aggregator_actors_per_learner is not NotProvided:
             self.num_aggregator_actors_per_learner = num_aggregator_actors_per_learner
         if max_requests_in_flight_per_aggregator_actor is not NotProvided:

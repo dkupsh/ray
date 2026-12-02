@@ -10,12 +10,14 @@ from typing import (
     List,
     Optional,
     Set,
+    Tuple,
     Type,
     Union,
 )
 
 import ray
 from ray._common.deprecation import Deprecated
+from ray.exceptions import RayTaskError
 from ray.rllib.core import (
     COMPONENT_LEARNER,
     COMPONENT_RL_MODULE,
@@ -46,7 +48,10 @@ from ray.rllib.utils.typing import (
     StateDict,
     T,
 )
+from ray._private.ray_constants import env_integer
 from ray.train._internal.backend_executor import BackendExecutor
+from ray.train._internal.worker_group import Worker, WorkerGroup, construct_metadata
+from ray.train.constants import ENABLE_SHARE_CUDA_VISIBLE_DEVICES_ENV
 from ray.util.annotations import PublicAPI
 from ray.util.metrics import Histogram
 
@@ -55,7 +60,121 @@ if TYPE_CHECKING:
     from ray.util.placement_group import PlacementGroup
 
 
-def _get_backend_config(learner_class: Type[Learner]) -> str:
+class LearnerFailure(RuntimeError):
+    """A remote Learner failed with an error the driver cannot rebuild, or a
+    LearnerGroup cannot reach every Learner."""
+
+
+def _learner_error(error: Exception) -> Exception:
+    # The failing Learner's own error, or a LearnerFailure with the full text
+    # of the error the driver received.
+    cause = getattr(error, "cause", None)
+    if isinstance(error, RayTaskError) and isinstance(cause, Exception):
+        return cause
+    return LearnerFailure(f"{type(error).__name__}: {error}")
+
+
+def _terminate(backend_executor: BackendExecutor, error: Exception) -> None:
+    """Kills every Learner, then raises the failing Learner's error."""
+    try:
+        backend_executor.shutdown(graceful_termination=False)
+    finally:
+        raise _learner_error(error) from None
+
+
+class _SupervisedLearners(FaultTolerantActorManager):
+    """The remote Learners of one LearnerGroup, whose calls fail fast.
+
+    A synchronous call waits for the Learners as they finish. On the first
+    failure, it kills every Learner, which ends any collective its peers are
+    blocked in, and raises the failing Learner's error. A Learner failure is
+    terminal for the LearnerGroup. Calls that return object refs or wait with
+    a timeout keep the manager's fault-tolerant results.
+    """
+
+    def __init__(
+        self, backend_executor: BackendExecutor, *, coordinated: bool, **kwargs
+    ):
+        super().__init__(
+            actors=[w.actor for w in backend_executor.worker_group.workers], **kwargs
+        )
+        self._backend_executor = backend_executor
+        # Whether any call may run collectives: a call that some Learner
+        # does not complete leaves its peers waiting.
+        self._coordinated = coordinated
+
+    @override(FaultTolerantActorManager)
+    def foreach_actor(
+        self,
+        func,
+        *,
+        timeout_seconds: Optional[float] = None,
+        return_obj_refs: bool = False,
+        **kwargs,
+    ) -> RemoteCallResults:
+        if self._coordinated:
+            if timeout_seconds is not None or return_obj_refs:
+                raise ValueError(
+                    "Learners that accumulate gradients take only synchronous "
+                    "calls, without `timeout_seconds` or `return_obj_refs`."
+                )
+            unhealthy = sorted(set(self.actor_ids()) - set(self.healthy_actor_ids()))
+            if unhealthy:
+                raise LearnerFailure(
+                    f"Learners {unhealthy} are out of service, and a call that "
+                    "skips them would apply to only some Learners."
+                )
+        return super().foreach_actor(
+            func,
+            timeout_seconds=timeout_seconds,
+            return_obj_refs=return_obj_refs,
+            **kwargs,
+        )
+
+    def supervise(self, refs: List[ray.ObjectRef]) -> List[Any]:
+        """Returns the results of one call per remote Learner, failing fast."""
+        results = {}
+        pending = list(refs)
+        while pending:
+            (ready,), pending = ray.wait(pending, num_returns=1)
+            try:
+                results[ready] = ray.get(ready)
+            except Exception as error:
+                _terminate(self._backend_executor, error)
+        return [results[ref] for ref in refs]
+
+    @override(FaultTolerantActorManager)
+    def _fetch_result(
+        self,
+        *,
+        remote_actor_ids: List[int],
+        remote_calls: List[ray.ObjectRef],
+        tags: List[str],
+        timeout_seconds: Optional[float] = None,
+        return_obj_refs: bool = False,
+        mark_healthy: bool = False,
+    ) -> Tuple[List[ray.ObjectRef], RemoteCallResults]:
+        if timeout_seconds is not None or return_obj_refs:
+            return super()._fetch_result(
+                remote_actor_ids=remote_actor_ids,
+                remote_calls=remote_calls,
+                tags=tags,
+                timeout_seconds=timeout_seconds,
+                return_obj_refs=return_obj_refs,
+                mark_healthy=mark_healthy,
+            )
+        results = RemoteCallResults()
+        values = self.supervise(remote_calls)
+        for actor_id, value, tag in zip(remote_actor_ids, values, tags):
+            results.add_result(actor_id, ResultOrError(result=value), tag)
+            if mark_healthy:
+                self.set_actor_state(actor_id, healthy=True)
+        return remote_calls, results
+
+
+def _get_backend_config(
+    learner_class: Type[Learner], timeout_s: Optional[int]
+) -> str:
     if learner_class.framework == "torch":
         from ray.train.torch.config import TorchConfig, _TorchBackend
 
@@ -71,7 +190,11 @@ def _get_backend_config(learner_class: Type[Learner]) -> str:
             def backend_cls(self):
                 return _RLlibTorchBackend
 
-        backend_config = RLlibTorchConfig()
+        backend_config = (
+            RLlibTorchConfig()
+            if timeout_s is None
+            else RLlibTorchConfig(timeout_s=timeout_s)
+        )
 
     else:
         raise ValueError(
@@ -80,6 +203,33 @@ def _get_backend_config(learner_class: Type[Learner]) -> str:
         )
 
     return backend_config
+
+
+class _LearnerWorkerGroup(WorkerGroup):
+    """A WorkerGroup that kills the Learner actors it created when one fails to
+    start, including those still in their constructors."""
+
+    def add_workers(self, num_workers: int):
+        actors = [
+            self._remote_cls.options(placement_group=self._placement_group).remote(
+                *self._actor_cls_args, **self._actor_cls_kwargs
+            )
+            for _ in range(num_workers)
+        ]
+        try:
+            metadata = ray.get(
+                [
+                    actor._RayTrainWorker__execute.options(
+                        name="_RayTrainWorker__execute.construct_metadata"
+                    ).remote(construct_metadata)
+                    for actor in actors
+                ]
+            )
+        except BaseException:
+            for actor in actors:
+                ray.kill(actor)
+            raise
+        self.workers.extend(map(Worker, actors, metadata))
 
 
 class RLlibBackendExecutor(BackendExecutor):
@@ -94,6 +244,46 @@ class RLlibBackendExecutor(BackendExecutor):
     def set_placement_group(self, placement_group):
         if placement_group is not None:
             self._placement_group = placement_group
+
+    def start(self, train_cls: Type[Learner], train_cls_kwargs: Dict[str, Any]):
+        """Starts the Learner actors and their process group once.
+
+        Unlike Train's executor, it never restarts the workers: any failure
+        raises its original error. The worker group holds or has killed
+        every Learner actor created, so `shutdown()` ends them all.
+        """
+        self.worker_group = _LearnerWorkerGroup(
+            num_workers=self._num_workers,
+            resources_per_worker=self._resources_per_worker,
+            actor_cls=train_cls,
+            actor_cls_kwargs=train_cls_kwargs,
+            placement_group=self._placement_group or "default",
+        )
+        self.worker_group.sort_workers_by_node_id_and_gpu_id()
+
+        from ray.data import DataContext
+
+        def _set_driver_dataset_context(ctx: DataContext):
+            DataContext._set_current(ctx)
+
+        self.worker_group.execute(
+            _set_driver_dataset_context, DataContext.get_current()
+        )
+        if self._resources_per_worker.get("GPU", 0) > 0 and env_integer(
+            ENABLE_SHARE_CUDA_VISIBLE_DEVICES_ENV,
+            self._backend.share_cuda_visible_devices,
+        ):
+            self._share_cuda_visible_devices()
+        for resource_config in self._resource_configs:
+            if self._is_share_resources_enabled(
+                resource_config.resource_name,
+                resource_config.resource_enable_sharing_env_var,
+            ):
+                self._share_resource_ids(
+                    resource_config.resource_name,
+                    resource_config.share_resource_ids_env_var,
+                )
+        self._backend.on_start(self.worker_group, self._backend_config)
 
 
 @PublicAPI(stability="alpha")
@@ -168,7 +358,9 @@ class LearnerGroup(Checkpointable):
 
         # N remote Learner workers.
         else:
-            backend_config = _get_backend_config(learner_class)
+            backend_config = _get_backend_config(
+                learner_class, self.config.learner_collective_timeout_s
+            )
 
             num_cpus_per_learner = (
                 self.config.num_cpus_per_learner
@@ -192,18 +384,30 @@ class LearnerGroup(Checkpointable):
             )
             # Set the placement group - if any - of the BackendExecutor.
             backend_executor.set_placement_group(placement_group)
-            backend_executor.start(
-                train_cls=learner_class,
-                train_cls_kwargs={
-                    "config": config,
-                    "module_spec": module_spec,
-                },
-            )
+            # The group owns the backend before it starts: a failure while
+            # starting, as in the process-group setup, kills every Learner.
             self._backend_executor = backend_executor
+            try:
+                backend_executor.start(
+                    train_cls=learner_class,
+                    train_cls_kwargs={
+                        "config": config,
+                        "module_spec": module_spec,
+                    },
+                )
+            except Exception as error:
+                _terminate(backend_executor, error)
 
+            self._worker_manager = _SupervisedLearners(
+                backend_executor,
+                coordinated=learner_class.accumulates_gradients(),
+                max_remote_requests_in_flight_per_actor=(
+                    self.config.max_requests_in_flight_per_learner
+                ),
+            )
             self._workers = [w.actor for w in backend_executor.worker_group.workers]
 
-            ray.get(
+            self._worker_manager.supervise(
                 [
                     worker._set_learner_index_and_placement_group.remote(
                         learner_index=idx,
@@ -213,15 +417,9 @@ class LearnerGroup(Checkpointable):
                 ]
             )
 
-            # Run the neural network building code on remote workers.
-            ray.get([w.build.remote() for w in self._workers])
-
-            self._worker_manager = FaultTolerantActorManager(
-                self._workers,
-                max_remote_requests_in_flight_per_actor=(
-                    self.config.max_requests_in_flight_per_learner
-                ),
-            )
+            # Run the neural network building code on remote workers. Building
+            # wraps modules in DDP, whose construction runs collectives.
+            self._worker_manager.supervise([w.build.remote() for w in self._workers])
 
         # Ray metrics
         self._metrics_update_time = Histogram(
@@ -342,6 +540,13 @@ class LearnerGroup(Checkpointable):
             # NEW: allow caller to defer Ray.get()/materialization to the learner thread.
             # TODO (simon): Set to `False` and create attribute in config.
             defer_solve = kwargs.pop("defer_solve_refs_to_learner", False)
+
+            if async_update and self.config.learner_class.accumulates_gradients():
+                raise ValueError(
+                    "Can't call `update(async_update=True)` with a Learner that "
+                    "accumulates gradients! Its update runs collectives that "
+                    "only a synchronous update supervises."
+                )
 
             # Local Learner instance.
             if self.is_local:
@@ -665,7 +870,8 @@ class LearnerGroup(Checkpointable):
                 (default) for all actors.
             timeout_seconds: Time to wait (in seconds) for results. Set this to 0.0 for
                 fire-and-forget. Set this to None (default) to wait infinitely (i.e. for
-                synchronous execution).
+                synchronous execution). A synchronous call fails fast: the first
+                Learner error kills every Learner and raises that error.
             return_obj_refs: whether to return ObjectRef instead of actual results.
                 Note, for fault tolerance reasons, these returned ObjectRefs should
                 never be resolved with ray.get() outside of the context of this manager.
