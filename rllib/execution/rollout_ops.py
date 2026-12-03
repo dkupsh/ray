@@ -1,4 +1,5 @@
 import logging
+from collections import defaultdict
 from typing import List, Optional, Union
 
 import tree
@@ -16,6 +17,11 @@ from ray.rllib.utils.typing import EpisodeType, SampleBatchType
 
 logger = logging.getLogger(__name__)
 
+# Tags the `sample()` requests of the continuous mode in the actor manager.
+_CONTINUOUS_SAMPLE_TAG = "synchronous_parallel_sample"
+# Bounds how long a returned request waits for its EnvRunner's next request.
+_CONTINUOUS_POLL_S = 0.1
+
 
 @ExperimentalAPI
 def synchronous_parallel_sample(
@@ -26,12 +32,19 @@ def synchronous_parallel_sample(
     concat: bool = True,
     sample_timeout_s: Optional[float] = None,
     random_actions: bool = False,
+    continuous: bool = False,
     _uses_new_env_runners: bool = False,
     _return_metrics: bool = False,
 ) -> Union[List[SampleBatchType], SampleBatchType, List[EpisodeType], EpisodeType]:
     """Runs parallel and synchronous rollouts on all remote workers.
 
-    Waits for all workers to return from the remote calls.
+    Waits for all workers to return from the remote calls. By default, sampling
+    proceeds in rounds of one `sample()` call per healthy remote worker, and each
+    round waits for its slowest call. With `continuous=True`, every healthy remote
+    worker keeps one call in flight instead: a worker whose call returns receives
+    its next call at once until the step quota is met. Then all calls in flight
+    are awaited, and their samples are included, so long samples are not
+    under-represented relative to short ones.
 
     If no remote workers exist (num_workers == 0), use the local worker
     for sampling.
@@ -53,6 +66,10 @@ def synchronous_parallel_sample(
         sample_timeout_s: The timeout in sec to use on the `foreach_env_runner` call.
             After this time, the call will return with a result (or not if all
             EnvRunners are stalling). If None, will block indefinitely and not timeout.
+            Must be None with `continuous=True`, which waits for every call.
+        continuous: Whether remote workers sample continuously until the quota is
+            met, instead of in rounds. Results are ordered as rounds would order
+            them: by each worker's call ordinal, then by worker ID.
         _uses_new_env_runners: Whether the new `EnvRunner API` is used. In this case
             episodes instead of `SampleBatch` objects are returned.
 
@@ -91,10 +108,36 @@ def synchronous_parallel_sample(
 
     random_action_kwargs = {} if not random_actions else {"random_actions": True}
 
+    def num_steps(batch_or_episodes, stats_dict):
+        return _num_steps_sampled(
+            batch_or_episodes,
+            stats_dict,
+            count_agent_steps=bool(max_agent_steps),
+            uses_new_env_runners=_uses_new_env_runners,
+        )
+
+    sample_continuously = continuous and worker_set.num_remote_workers() > 0
+    if sample_continuously:
+        if sample_timeout_s is not None:
+            raise ValueError("continuous sampling waits for every `sample()` call")
+        sample_batches_or_episodes, all_stats_dicts = _sample_continuously(
+            worker_set=worker_set,
+            sample=(
+                (lambda w: (w.sample(**random_action_kwargs), w.get_metrics()))
+                if _return_metrics
+                else (lambda w: (w.sample(**random_action_kwargs), None))
+            ),
+            num_steps=num_steps,
+            max_steps=max_agent_or_env_steps,
+        )
+
     # Stop collecting batches as soon as one criterium is met.
-    while (max_agent_or_env_steps is None and agent_or_env_steps == 0) or (
-        max_agent_or_env_steps is not None
-        and agent_or_env_steps < max_agent_or_env_steps
+    while not sample_continuously and (
+        (max_agent_or_env_steps is None and agent_or_env_steps == 0)
+        or (
+            max_agent_or_env_steps is not None
+            and agent_or_env_steps < max_agent_or_env_steps
+        )
     ):
         # No remote workers in the set -> Use local worker for collecting
         # samples.
@@ -137,33 +180,14 @@ def synchronous_parallel_sample(
 
         # Update our counters for the stopping criterion of the while loop.
         if _return_metrics:
-            if max_agent_steps:
-                agent_or_env_steps += sum(
-                    int(agent_stat)
-                    for stat_dict in stats_dicts
-                    for agent_stat in stat_dict[NUM_AGENT_STEPS_SAMPLED].values()
-                )
-            else:
-                agent_or_env_steps += sum(
-                    int(stat_dict.get(NUM_ENV_STEPS_SAMPLED, 0))
-                    for stat_dict in stats_dicts
-                )
+            agent_or_env_steps += sum(
+                num_steps(None, stat_dict) for stat_dict in stats_dicts
+            )
             sample_batches_or_episodes.extend(sampled_data)
             all_stats_dicts.extend(stats_dicts)
         else:
             for batch_or_episode in sampled_data:
-                if max_agent_steps:
-                    agent_or_env_steps += (
-                        sum(e.agent_steps() for e in batch_or_episode)
-                        if _uses_new_env_runners
-                        else batch_or_episode.agent_steps()
-                    )
-                else:
-                    agent_or_env_steps += (
-                        sum(e.env_steps() for e in batch_or_episode)
-                        if _uses_new_env_runners
-                        else batch_or_episode.env_steps()
-                    )
+                agent_or_env_steps += num_steps(batch_or_episode, None)
                 sample_batches_or_episodes.append(batch_or_episode)
                 # Break out (and ignore the remaining samples) if max timesteps (batch
                 # size) reached. We want to avoid collecting batches that are too large
@@ -186,6 +210,72 @@ def synchronous_parallel_sample(
     if _return_metrics:
         return sample_batches_or_episodes, all_stats_dicts
     return sample_batches_or_episodes
+
+
+def _num_steps_sampled(
+    batch_or_episodes, stats_dict, *, count_agent_steps, uses_new_env_runners
+):
+    """Counts the steps of one `sample()` result, from its metrics if given."""
+    if stats_dict is not None:
+        if count_agent_steps:
+            return sum(
+                int(agent_stat)
+                for agent_stat in stats_dict[NUM_AGENT_STEPS_SAMPLED].values()
+            )
+        return int(stats_dict.get(NUM_ENV_STEPS_SAMPLED, 0))
+    if count_agent_steps:
+        return (
+            sum(e.agent_steps() for e in batch_or_episodes)
+            if uses_new_env_runners
+            else batch_or_episodes.agent_steps()
+        )
+    return (
+        sum(e.env_steps() for e in batch_or_episodes)
+        if uses_new_env_runners
+        else batch_or_episodes.env_steps()
+    )
+
+
+def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
+    """Keeps one `sample()` call in flight per healthy remote worker.
+
+    A returned call is re-issued to its worker until `max_steps` is met (with
+    `max_steps=None`, each worker receives one call). Every call in flight is then
+    awaited, and its result is kept.
+
+    Returns:
+        The results and their metrics, ordered by each worker's call ordinal and
+        then by worker ID.
+    """
+
+    def issue(worker_ids):
+        # The actor manager addresses every worker when given no worker IDs.
+        if worker_ids:
+            worker_set.foreach_env_runner_async(
+                sample, tag=_CONTINUOUS_SAMPLE_TAG, remote_worker_ids=worker_ids
+            )
+
+    num_returned = defaultdict(int)
+    returned = []
+    steps = 0
+    issue(worker_set.healthy_worker_ids())
+    while worker_set.num_in_flight_async_reqs(_CONTINUOUS_SAMPLE_TAG) > 0:
+        ready = worker_set.fetch_ready_async_reqs(
+            tags=_CONTINUOUS_SAMPLE_TAG, timeout_seconds=_CONTINUOUS_POLL_S
+        )
+        for worker_id, (batch_or_episodes, stats_dict) in ready:
+            returned.append(
+                (num_returned[worker_id], worker_id, batch_or_episodes, stats_dict)
+            )
+            num_returned[worker_id] += 1
+            steps += num_steps(batch_or_episodes, stats_dict)
+        if max_steps is not None and steps < max_steps:
+            issue([worker_id for worker_id, _ in ready])
+
+    if worker_set.num_healthy_remote_workers() <= 0:
+        logger.warning("No healthy remote workers left. Trying to restore workers ...")
+    returned.sort(key=lambda result: result[:2])
+    return [r[2] for r in returned], [r[3] for r in returned]
 
 
 @OldAPIStack

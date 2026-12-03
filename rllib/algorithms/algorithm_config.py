@@ -340,6 +340,7 @@ class AlgorithmConfig(_Config):
         self.episodes_to_numpy = True
         self.max_requests_in_flight_per_env_runner = 1
         self.sample_timeout_s = 60.0
+        self.continuous_sampling = False
         self.create_env_on_local_worker = False
         self._env_to_module_connector = None
         self.add_default_connectors_to_env_to_module_pipeline = True
@@ -1889,6 +1890,7 @@ class AlgorithmConfig(_Config):
         custom_resources_per_env_runner: Optional[dict] = NotProvided,
         validate_env_runners_after_construction: Optional[bool] = NotProvided,
         sample_timeout_s: Optional[float] = NotProvided,
+        continuous_sampling: Optional[bool] = NotProvided,
         max_requests_in_flight_per_env_runner: Optional[int] = NotProvided,
         env_to_module_connector: Optional[
             Callable[[EnvType], Union["ConnectorV2", List["ConnectorV2"]]]
@@ -1968,6 +1970,11 @@ class AlgorithmConfig(_Config):
                 synchronously in turn with their update step (e.g., PPO or DQN). Not
                 relevant for any algos that sample asynchronously, such as APPO or
                 IMPALA.
+            continuous_sampling: Whether each remote EnvRunner keeps one `sample()`
+                call in flight until the train batch quota is met, instead of
+                sampling in rounds that wait for their slowest call. Once the quota
+                is met, the calls in flight are awaited and their samples are kept.
+                Requires `sample_timeout_s=None`. Used by PPO.
             max_requests_in_flight_per_env_runner: Max number of in-flight requests
                 to each EnvRunner (actor)). See the
                 `ray.rllib.utils.actor_manager.FaultTolerantActorManager` class for more
@@ -2169,6 +2176,8 @@ class AlgorithmConfig(_Config):
 
         if sample_timeout_s is not NotProvided:
             self.sample_timeout_s = sample_timeout_s
+        if continuous_sampling is not NotProvided:
+            self.continuous_sampling = continuous_sampling
         if max_requests_in_flight_per_env_runner is not NotProvided:
             self.max_requests_in_flight_per_env_runner = (
                 max_requests_in_flight_per_env_runner
