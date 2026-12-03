@@ -551,6 +551,16 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
 
     @override(EnvRunner)
     def get_metrics(self) -> ResultDict:
+        self._log_done_episodes()
+        # Return reduced metrics.
+        return self.metrics.reduce()
+
+    def _log_done_episodes(self):
+        """Logs the metrics of the completed episodes and releases them.
+
+        `get_metrics()` calls this. A subclass can also call it at the end of
+        `sample()` so that the runner keeps no returned episode until then.
+        """
         # Compute per-episode metrics (only on already completed episodes).
         for eps in self._done_episodes_for_metrics:
             assert eps.is_done
@@ -571,9 +581,6 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
 
         # Now that we have logged everything, clear cache of done episodes.
         self._done_episodes_for_metrics.clear()
-
-        # Return reduced metrics.
-        return self.metrics.reduce()
 
     @override(Checkpointable)
     def get_state(
