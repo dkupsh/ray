@@ -348,12 +348,16 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
                         + ts
                     ) * (self.config.num_env_runners or 1)
                     with self.metrics.log_time(RLMODULE_INFERENCE_TIMER):
-                        to_env = self.module.forward_exploration(
-                            to_module, t=global_env_steps_lifetime
+                        to_env = self._policy_forward(
+                            self.module.forward_exploration,
+                            to_module,
+                            t=global_env_steps_lifetime,
                         )
                 else:
                     with self.metrics.log_time(RLMODULE_INFERENCE_TIMER):
-                        to_env = self.module.forward_inference(to_module)
+                        to_env = self._policy_forward(
+                            self.module.forward_inference, to_module
+                        )
 
                 # Module-to-env connector.
                 to_env = self._module_to_env(
@@ -520,6 +524,14 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
 
         # Return collected episode data.
         return done_episodes_to_return + ongoing_episodes_to_return
+
+    def _policy_forward(self, forward, batch, **kwargs):
+        """Runs the sampler's own RLModule pass that chooses actions.
+
+        Subclasses can scope state to these passes. Callbacks receive the same
+        module but never run inside this method.
+        """
+        return forward(batch, **kwargs)
 
     @override(EnvRunner)
     def get_spaces(self):
