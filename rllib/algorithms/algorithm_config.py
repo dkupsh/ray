@@ -336,6 +336,7 @@ class AlgorithmConfig(_Config):
         self.num_cpus_per_env_runner = 1
         self.num_gpus_per_env_runner = 0
         self.custom_resources_per_env_runner = {}
+        self.memory_per_env_runner = None
         self.runtime_env_per_env_runner = None
         self.validate_env_runners_after_construction = True
         self.episodes_to_numpy = True
@@ -1888,6 +1889,7 @@ class AlgorithmConfig(_Config):
         num_cpus_per_env_runner: Optional[int] = NotProvided,
         num_gpus_per_env_runner: Optional[Union[float, int]] = NotProvided,
         custom_resources_per_env_runner: Optional[dict] = NotProvided,
+        memory_per_env_runner: Optional[int] = NotProvided,
         runtime_env_per_env_runner: Optional[dict] = NotProvided,
         validate_env_runners_after_construction: Optional[bool] = NotProvided,
         sample_timeout_s: Optional[float] = NotProvided,
@@ -1964,6 +1966,9 @@ class AlgorithmConfig(_Config):
                 unusually expensive.
             custom_resources_per_env_runner: Any custom Ray resources to allocate per
                 EnvRunner.
+            memory_per_env_runner: The Ray `memory` bytes to reserve for each remote
+                EnvRunner, in its placement bundle and for its actor, or None to
+                reserve none. Ray refuses `memory` in custom resources.
             runtime_env_per_env_runner: The Ray runtime environment of each remote
                 EnvRunner actor, or None to inherit the creator's. Its `env_vars`
                 are set before the actor's process starts, so they reach settings
@@ -2173,6 +2178,8 @@ class AlgorithmConfig(_Config):
             self.num_gpus_per_env_runner = num_gpus_per_env_runner
         if custom_resources_per_env_runner is not NotProvided:
             self.custom_resources_per_env_runner = custom_resources_per_env_runner
+        if memory_per_env_runner is not NotProvided:
+            self.memory_per_env_runner = memory_per_env_runner
         if runtime_env_per_env_runner is not NotProvided:
             self.runtime_env_per_env_runner = runtime_env_per_env_runner
 

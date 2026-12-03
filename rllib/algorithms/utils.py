@@ -157,10 +157,16 @@ class AggregatorActor(FaultAwareApply):
 
 
 def _get_env_runner_bundles(config):
+    memory = (
+        {}
+        if config.memory_per_env_runner is None
+        else {"memory": config.memory_per_env_runner}
+    )
     return [
         {
             "CPU": config.num_cpus_per_env_runner,
             "GPU": config.num_gpus_per_env_runner,
+            **memory,
             **config.custom_resources_per_env_runner,
         }
         for _ in range(config.num_env_runners)
