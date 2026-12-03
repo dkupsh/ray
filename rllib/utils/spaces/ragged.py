@@ -12,11 +12,24 @@ class RaggedArray(np.ndarray):
 
 
 @DeveloperAPI
+class DeferredRow:
+    """A row that a RaggedBatch carries in an encoded form.
+
+    Batching, slicing, and framework conversions pass the row through
+    unchanged. Its consumer materializes the row's array where it uses it.
+    `len()` of the row is the leading extent of that array.
+    """
+
+    __slots__ = ()
+
+
+@DeveloperAPI
 class RaggedBatch:
     """A batch-axis leaf whose items are NumPy arrays or framework tensors.
 
     Each item retains its own leading extent and dtype. A leaf stays ragged
-    even when the rows in one batch happen to have equal shapes.
+    even when the rows in one batch happen to have equal shapes. An item may
+    also be a `DeferredRow`, which the batch carries as it is.
     """
 
     def __init__(self, rows):
