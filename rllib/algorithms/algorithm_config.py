@@ -1974,7 +1974,9 @@ class AlgorithmConfig(_Config):
                 call in flight until the train batch quota is met, instead of
                 sampling in rounds that wait for their slowest call. Once the quota
                 is met, the calls in flight are awaited and their samples are kept.
-                Requires `sample_timeout_s=None`. Used by PPO.
+                If every EnvRunner fails first, the samples so far are returned,
+                which may fall short of the quota. Requires `sample_timeout_s=None`
+                and `max_requests_in_flight_per_env_runner >= 1`. Used by PPO.
             max_requests_in_flight_per_env_runner: Max number of in-flight requests
                 to each EnvRunner (actor)). See the
                 `ray.rllib.utils.actor_manager.FaultTolerantActorManager` class for more
@@ -4969,6 +4971,11 @@ class AlgorithmConfig(_Config):
             logger.warning(errmsg)
 
     def _validate_env_runner_settings(self) -> None:
+        if self.continuous_sampling and self.max_requests_in_flight_per_env_runner < 1:
+            self._value_error(
+                "`continuous_sampling` keeps one `sample()` call in flight per "
+                "EnvRunner and requires `max_requests_in_flight_per_env_runner >= 1`."
+            )
         allowed_vectorize_modes = set(
             list(gym.VectorizeMode) + [mode.value for mode in gym.VectorizeMode]
         )

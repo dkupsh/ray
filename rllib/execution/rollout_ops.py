@@ -1,3 +1,4 @@
+import itertools
 import logging
 from collections import defaultdict
 from typing import List, Optional, Union
@@ -17,8 +18,9 @@ from ray.rllib.utils.typing import EpisodeType, SampleBatchType
 
 logger = logging.getLogger(__name__)
 
-# Tags the `sample()` requests of the continuous mode in the actor manager.
+# Prefixes the actor manager tag that each continuous sampling call owns.
 _CONTINUOUS_SAMPLE_TAG = "synchronous_parallel_sample"
+_continuous_sample_calls = itertools.count()
 # Bounds how long a returned request waits for its EnvRunner's next request.
 _CONTINUOUS_POLL_S = 0.1
 
@@ -127,7 +129,7 @@ def synchronous_parallel_sample(
                 if _return_metrics
                 else (lambda w: (w.sample(**random_action_kwargs), None))
             ),
-            num_steps=num_steps,
+            num_steps=lambda batch_or_episodes: num_steps(batch_or_episodes, None),
             max_steps=max_agent_or_env_steps,
         )
 
@@ -241,36 +243,49 @@ def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
 
     A returned call is re-issued to its worker until `max_steps` is met (with
     `max_steps=None`, each worker receives one call). Every call in flight is then
-    awaited, and its result is kept.
+    awaited, and its result is kept. The quota counts the returned samples, not
+    their metrics. A worker that fails receives no further call, so once every
+    worker has failed, the results so far are returned even below the quota.
+    The calls carry a tag unique to this invocation, and every exit awaits them,
+    so no call outlives the invocation.
 
     Returns:
         The results and their metrics, ordered by each worker's call ordinal and
         then by worker ID.
     """
+    tag = f"{_CONTINUOUS_SAMPLE_TAG}:{next(_continuous_sample_calls)}"
 
     def issue(worker_ids):
         # The actor manager addresses every worker when given no worker IDs.
         if worker_ids:
             worker_set.foreach_env_runner_async(
-                sample, tag=_CONTINUOUS_SAMPLE_TAG, remote_worker_ids=worker_ids
+                sample, tag=tag, remote_worker_ids=worker_ids
             )
 
     num_returned = defaultdict(int)
     returned = []
     steps = 0
-    issue(worker_set.healthy_worker_ids())
-    while worker_set.num_in_flight_async_reqs(_CONTINUOUS_SAMPLE_TAG) > 0:
-        ready = worker_set.fetch_ready_async_reqs(
-            tags=_CONTINUOUS_SAMPLE_TAG, timeout_seconds=_CONTINUOUS_POLL_S
-        )
-        for worker_id, (batch_or_episodes, stats_dict) in ready:
-            returned.append(
-                (num_returned[worker_id], worker_id, batch_or_episodes, stats_dict)
+    try:
+        issue(worker_set.healthy_worker_ids())
+        while worker_set.num_in_flight_async_reqs(tag) > 0:
+            ready = worker_set.fetch_ready_async_reqs(
+                tags=tag, timeout_seconds=_CONTINUOUS_POLL_S
             )
-            num_returned[worker_id] += 1
-            steps += num_steps(batch_or_episodes, stats_dict)
-        if max_steps is not None and steps < max_steps:
-            issue([worker_id for worker_id, _ in ready])
+            for worker_id, (batch_or_episodes, stats_dict) in ready:
+                returned.append(
+                    (num_returned[worker_id], worker_id, batch_or_episodes, stats_dict)
+                )
+                num_returned[worker_id] += 1
+                steps += num_steps(batch_or_episodes)
+            if max_steps is not None and steps < max_steps:
+                issue([worker_id for worker_id, _ in ready])
+    finally:
+        # Reached with calls in flight only when an exception ends the loop.
+        while worker_set.num_in_flight_async_reqs(tag) > 0:
+            try:
+                worker_set.fetch_ready_async_reqs(tags=tag, timeout_seconds=None)
+            except Exception:
+                logger.exception("Discarding a call of a failed continuous sample")
 
     if worker_set.num_healthy_remote_workers() <= 0:
         logger.warning("No healthy remote workers left. Trying to restore workers ...")
