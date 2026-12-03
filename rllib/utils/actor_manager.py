@@ -381,6 +381,17 @@ class FaultTolerantActorManager:
         )
 
     @DeveloperAPI
+    def actor_ids_with_outstanding_async_reqs(
+        self, tag: Optional[str] = None
+    ) -> List[int]:
+        """Return the sorted IDs of the actors with outstanding async requests."""
+        return sorted(
+            actor_id
+            for actor_id, state in self._remote_actor_states.items()
+            if state.get_num_in_flight_requests(tag) > 0
+        )
+
+    @DeveloperAPI
     def is_actor_healthy(self, actor_id: int) -> bool:
         """Whether a remote actor is in healthy state.
 
@@ -617,18 +628,26 @@ class FaultTolerantActorManager:
         if not limited_remote_actor_ids:
             return 0
 
-        remote_calls = self._call_actors(
-            func=limited_func,
-            kwargs=limited_kwargs,
-            remote_actor_ids=limited_remote_actor_ids,
-        )
-
-        # Save these as outstanding requests.
-        for id, call in zip(limited_remote_actor_ids, remote_calls):
+        # Save each call as an outstanding request before submitting the next, so
+        # that the calls already submitted stay tracked if a submission raises.
+        for i, id in enumerate(limited_remote_actor_ids):
+            (call,) = self._call_actors(
+                func=(
+                    [limited_func[i]]
+                    if isinstance(limited_func, list)
+                    else limited_func
+                ),
+                kwargs=(
+                    [limited_kwargs[i]]
+                    if isinstance(limited_kwargs, list)
+                    else limited_kwargs
+                ),
+                remote_actor_ids=[id],
+            )
             self._remote_actor_states[id].increment_requests(tag)
             self._in_flight_req_to_actor_id[call] = (tag, id)
 
-        return len(remote_calls)
+        return len(limited_remote_actor_ids)
 
     @DeveloperAPI
     def fetch_ready_async_reqs(

@@ -370,6 +370,10 @@ class EnvRunnerGroup:
         """Returns the number of in-flight async requests."""
         return self._worker_manager.num_outstanding_async_reqs(tag=tag)
 
+    def in_flight_async_req_worker_ids(self, tag: Optional[str] = None) -> List[int]:
+        """Returns the sorted IDs of the EnvRunners with in-flight async requests."""
+        return self._worker_manager.actor_ids_with_outstanding_async_reqs(tag=tag)
+
     def num_remote_worker_restarts(self) -> int:
         """Total number of times managed remote workers have been restarted."""
         return self._worker_manager.total_num_restarts()
