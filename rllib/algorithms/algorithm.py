@@ -2296,7 +2296,12 @@ class Algorithm(Checkpointable, Trainable):
         return env_runner_results, env_steps, agent_steps, all_batches
 
     @OverrideToImplementCustomLogic
-    def restore_env_runners(self, env_runner_group: EnvRunnerGroup) -> List[int]:
+    def restore_env_runners(
+        self,
+        env_runner_group: EnvRunnerGroup,
+        *,
+        probe_timeout_seconds: Optional[float] = None,
+    ) -> List[int]:
         """Try bringing back unhealthy EnvRunners and - if successful - sync with local.
 
         Algorithms that use custom EnvRunners may override this method to
@@ -2307,6 +2312,11 @@ class Algorithm(Checkpointable, Trainable):
         Args:
             env_runner_group: The EnvRunnerGroup to restore. This may be the training or
                 the evaluation EnvRunnerGroup.
+            probe_timeout_seconds: Per-EnvRunner timeout of the health probe that
+                precedes the sync. If None (default), uses
+                ``AlgorithmConfig.env_runner_health_probe_timeout_s``. A caller that
+                has already probed the EnvRunners can pass 0 to sync those that
+                answered without waiting again for the rest.
 
         Returns:
             A list of EnvRunner indices that have been restored during the call of
@@ -2316,7 +2326,9 @@ class Algorithm(Checkpointable, Trainable):
         # if there are no unhealthy workers.
         restored = None
         if self.config.is_online:
-            restored = env_runner_group.probe_unhealthy_env_runners()
+            restored = env_runner_group.probe_unhealthy_env_runners(
+                timeout_seconds=probe_timeout_seconds
+            )
 
         if not restored:
             return []
