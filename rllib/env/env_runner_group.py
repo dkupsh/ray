@@ -134,6 +134,7 @@ class EnvRunnerGroup:
             "num_cpus": self._remote_config.num_cpus_per_env_runner,
             "num_gpus": self._remote_config.num_gpus_per_env_runner,
             "resources": self._remote_config.custom_resources_per_env_runner,
+            "runtime_env": self._remote_config.runtime_env_per_env_runner,
             "max_restarts": (
                 config.max_num_env_runner_restarts
                 if config.restart_failed_env_runners

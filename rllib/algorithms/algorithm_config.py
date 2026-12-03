@@ -336,6 +336,7 @@ class AlgorithmConfig(_Config):
         self.num_cpus_per_env_runner = 1
         self.num_gpus_per_env_runner = 0
         self.custom_resources_per_env_runner = {}
+        self.runtime_env_per_env_runner = None
         self.validate_env_runners_after_construction = True
         self.episodes_to_numpy = True
         self.max_requests_in_flight_per_env_runner = 1
@@ -1887,6 +1888,7 @@ class AlgorithmConfig(_Config):
         num_cpus_per_env_runner: Optional[int] = NotProvided,
         num_gpus_per_env_runner: Optional[Union[float, int]] = NotProvided,
         custom_resources_per_env_runner: Optional[dict] = NotProvided,
+        runtime_env_per_env_runner: Optional[dict] = NotProvided,
         validate_env_runners_after_construction: Optional[bool] = NotProvided,
         sample_timeout_s: Optional[float] = NotProvided,
         max_requests_in_flight_per_env_runner: Optional[int] = NotProvided,
@@ -1962,6 +1964,11 @@ class AlgorithmConfig(_Config):
                 unusually expensive.
             custom_resources_per_env_runner: Any custom Ray resources to allocate per
                 EnvRunner.
+            runtime_env_per_env_runner: The Ray runtime environment of each remote
+                EnvRunner actor, or None to inherit the creator's. Its `env_vars`
+                are set before the actor's process starts, so they reach settings
+                read at process start, such as allocator tunables. Recreated
+                EnvRunners use the same runtime environment.
             sample_timeout_s: The timeout in seconds for calling `sample()` on remote
                 EnvRunner workers. Results (episode list) from workers that take longer
                 than this time are discarded. Only used by algorithms that sample
@@ -2166,6 +2173,8 @@ class AlgorithmConfig(_Config):
             self.num_gpus_per_env_runner = num_gpus_per_env_runner
         if custom_resources_per_env_runner is not NotProvided:
             self.custom_resources_per_env_runner = custom_resources_per_env_runner
+        if runtime_env_per_env_runner is not NotProvided:
+            self.runtime_env_per_env_runner = runtime_env_per_env_runner
 
         if sample_timeout_s is not NotProvided:
             self.sample_timeout_s = sample_timeout_s
