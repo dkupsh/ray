@@ -67,9 +67,9 @@ class GeneralAdvantageEstimation(ConnectorV2):
                 of computing the value function over the batch. The recording
                 module must hold the weights being trained, as in synchronous
                 sampling with a weight sync after every update. A recorded episode
-                holds no value for the observation after its last step, so the
-                batch may contain no truncated step, including those of
-                `AddOneTsToEpisodesAndTruncate`.
+                holds no value for the observation after its last step, so every
+                episode must be terminated: neither truncated, including by
+                `AddOneTsToEpisodesAndTruncate`, nor an unfinished chunk.
         """
         super().__init__(input_observation_space, input_action_space)
         self.gamma = gamma
@@ -96,6 +96,8 @@ class GeneralAdvantageEstimation(ConnectorV2):
         sa_episodes_list = list(
             self.single_agent_episode_iterator(episodes, agents_that_stepped_only=False)
         )
+        if self.recorded_values and not all(e.is_terminated for e in sa_episodes_list):
+            raise ValueError("GAE over recorded values requires terminated episodes")
         # Perform the value nets' forward passes.
         # TODO (sven): We need to check here in the pipeline already, whether a module
         #  should even be updated or not (which we usually do after(!) the Learner
@@ -215,8 +217,4 @@ class GeneralAdvantageEstimation(ConnectorV2):
     def _values(self, module, module_batch):
         if not self.recorded_values:
             return module.compute_values(module_batch)
-        if convert_to_numpy(module_batch[Columns.TRUNCATEDS]).any():
-            raise ValueError(
-                "GAE over recorded values requires episodes without truncated steps"
-            )
         return module_batch[Columns.VF_PREDS]
