@@ -1,6 +1,7 @@
 import itertools
 import logging
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from typing import List, Optional, Union
 
 import tree
@@ -23,6 +24,12 @@ _CONTINUOUS_SAMPLE_TAG = "synchronous_parallel_sample"
 _continuous_sample_calls = itertools.count()
 # Bounds how long a returned request waits for its EnvRunner's next request.
 _CONTINUOUS_POLL_S = 0.1
+# Bounds how long a failed continuous sample waits for its calls in flight.
+_CONTINUOUS_CLEANUP_S = 600.0
+
+
+class UnretiredSampleCallsError(RuntimeError):
+    """A failed continuous sample could not retire its calls in flight."""
 
 
 @ExperimentalAPI
@@ -246,14 +253,22 @@ def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
     awaited, and its result is kept. The quota counts the returned samples, not
     their metrics. A worker that fails receives no further call, so once every
     worker has failed, the results so far are returned even below the quota.
-    The calls carry a tag unique to this invocation, and every exit awaits them,
-    so no call outlives the invocation.
+    The calls carry a tag unique to this invocation. An exception ends the
+    invocation only after its calls in flight have returned or failed.
 
     Returns:
         The results and their metrics, ordered by each worker's call ordinal and
         then by worker ID.
+
+    Raises:
+        UnretiredSampleCallsError: If, after an exception, the calls in flight do
+            not return or fail within `_CONTINUOUS_CLEANUP_S`, or fetching them
+            fails without retiring any. The exception is its context.
     """
     tag = f"{_CONTINUOUS_SAMPLE_TAG}:{next(_continuous_sample_calls)}"
+
+    # Calls issued to each worker whose results this invocation has not received.
+    unreceived = Counter()
 
     def issue(worker_ids):
         # The actor manager addresses every worker when given no worker IDs.
@@ -261,6 +276,7 @@ def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
             worker_set.foreach_env_runner_async(
                 sample, tag=tag, remote_worker_ids=worker_ids
             )
+            unreceived.update(worker_ids)
 
     num_returned = defaultdict(int)
     returned = []
@@ -272,6 +288,7 @@ def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
                 tags=tag, timeout_seconds=_CONTINUOUS_POLL_S
             )
             for worker_id, (batch_or_episodes, stats_dict) in ready:
+                unreceived[worker_id] -= 1
                 returned.append(
                     (num_returned[worker_id], worker_id, batch_or_episodes, stats_dict)
                 )
@@ -281,16 +298,38 @@ def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
                 issue([worker_id for worker_id, _ in ready])
     finally:
         # Reached with calls in flight only when an exception ends the loop.
-        while worker_set.num_in_flight_async_reqs(tag) > 0:
-            try:
-                worker_set.fetch_ready_async_reqs(tags=tag, timeout_seconds=None)
-            except Exception:
-                logger.exception("Discarding a call of a failed continuous sample")
+        _retire_calls(worker_set, tag, unreceived)
 
     if worker_set.num_healthy_remote_workers() <= 0:
         logger.warning("No healthy remote workers left. Trying to restore workers ...")
     returned.sort(key=lambda result: result[:2])
     return [r[2] for r in returned], [r[3] for r in returned]
+
+
+def _retire_calls(worker_set, tag, unreceived):
+    """Waits for the calls in flight under `tag` and discards their results."""
+    deadline = time.monotonic() + _CONTINUOUS_CLEANUP_S
+    while (pending := worker_set.num_in_flight_async_reqs(tag)) > 0:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            for worker_id, _ in worker_set.fetch_ready_async_reqs(
+                tags=tag, timeout_seconds=remaining
+            ):
+                unreceived[worker_id] -= 1
+        except Exception:
+            logger.exception("Discarding a call of a failed continuous sample")
+            if worker_set.num_in_flight_async_reqs(tag) == pending:
+                # The fetch retired no call, so retrying it cannot either.
+                break
+    pending = worker_set.num_in_flight_async_reqs(tag)
+    if pending > 0:
+        raise UnretiredSampleCallsError(
+            f"{pending} sample calls of a failed continuous sample are still in "
+            "flight; calls not received from EnvRunners "
+            f"{sorted(worker for worker, count in unreceived.items() if count > 0)}"
+        )
 
 
 @OldAPIStack
