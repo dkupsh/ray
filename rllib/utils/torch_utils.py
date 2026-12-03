@@ -370,6 +370,40 @@ def convert_to_torch_tensor(
     return tensor
 
 
+@DeveloperAPI
+def materialize_on_device(batch, device=None):
+    """Materializes the deferred rows of a (nested) batch of tensors.
+
+    This is the one place that materializes a `DeferredRow`: each becomes a
+    tensor, one row at a time. Given a device, the batch's tensors, the
+    materialized rows included, are copied there as well.
+
+    Args:
+        batch: A (nested) structure whose leaves are tensors, RaggedBatches of
+            tensors and deferred rows, or other values, which pass unchanged.
+        device: The device to copy the tensors to, or None to keep them where
+            they are.
+
+    Returns:
+        The structure with every deferred row materialized.
+    """
+
+    def place(tensor):
+        return tensor if device is None else tensor.to(device)
+
+    def row(item):
+        if isinstance(item, DeferredRow):
+            item = torch.from_numpy(item.materialize())
+        return place(item)
+
+    def leaf(value):
+        if isinstance(value, RaggedBatch):
+            return value.map(row)
+        return place(value) if torch.is_tensor(value) else value
+
+    return graph_space_utils.map_structure(leaf, batch)
+
+
 @PublicAPI
 def copy_torch_tensors(x: TensorStructType, device: Optional[str] = None):
     """Creates a copy of `x` and makes deep copies torch.Tensors in x.
