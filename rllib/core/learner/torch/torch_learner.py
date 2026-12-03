@@ -704,7 +704,7 @@ class TorchLearner(Learner):
                     for module in self._module._rl_modules.values():
                         # Compile only TorchRLModules, e.g. we don't want to compile
                         # a RandomRLModule.
-                        if isinstance(self._module, TorchRLModule):
+                        if isinstance(module, TorchRLModule):
                             module.compile(self._torch_compile_cfg)
                 else:
                     raise ValueError(
