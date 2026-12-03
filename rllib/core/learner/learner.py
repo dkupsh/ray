@@ -1075,7 +1075,9 @@ class Learner(Checkpointable):
         minibatch. Override this to bound the memory of one training step, for
         example by the size of each row. The Learner copies each micro-batch to
         `self.device` just before computing it, so a minibatch that the learner
-        connector left on the host never resides on the device as a whole.
+        connector left on the host never resides on the device as a whole. It
+        materializes a micro-batch's `DeferredRow` items in the same copy, so
+        a deferred row is whole only while its micro-batch is computed.
 
         Each module's loss in a micro-batch is weighted by that micro-batch's share
         of the module's loss rows: the `Columns.LOSS_MASK` rows, or every row without

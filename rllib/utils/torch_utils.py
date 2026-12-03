@@ -294,7 +294,14 @@ def convert_to_torch_tensor(
         if torch.is_tensor(item):
             tensor = item
         elif isinstance(item, np.ndarray):
-            # Leave object or string arrays as is.
+            # Leave object or string arrays as is. A deferred row belongs in a
+            # RaggedBatch, which keeps it until a Learner materializes it.
+            if item.dtype == object and any(
+                isinstance(row, DeferredRow) for row in item.flat
+            ):
+                raise TypeError(
+                    "a DeferredRow reached tensor conversion outside a RaggedBatch"
+                )
             if item.dtype == object or item.dtype.type is np.str_:
                 return item
             # If the numpy array is not writable, suppress warnings.

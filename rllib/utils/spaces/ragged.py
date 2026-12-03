@@ -16,11 +16,16 @@ class DeferredRow:
     """A row that a RaggedBatch carries in an encoded form.
 
     Batching, slicing, and framework conversions pass the row through
-    unchanged. Its consumer materializes the row's array where it uses it.
-    `len()` of the row is the leading extent of that array.
+    unchanged. A Learner materializes the row when it copies a micro-batch
+    to its device, so a row is whole only while its micro-batch is computed.
+    `len()` of the row is the leading extent of its array.
     """
 
     __slots__ = ()
+
+    def materialize(self) -> np.ndarray:
+        """Return a new array holding the row."""
+        raise NotImplementedError
 
 
 @DeveloperAPI

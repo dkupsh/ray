@@ -53,7 +53,7 @@ from ray.rllib.utils.metrics import (
 )
 from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.spaces import graph_space_utils
-from ray.rllib.utils.spaces.ragged import RaggedBatch
+from ray.rllib.utils.spaces.ragged import DeferredRow, RaggedBatch
 from ray.rllib.utils.torch_utils import convert_to_torch_tensor
 from ray.rllib.utils.typing import (
     ModuleID,
@@ -248,21 +248,27 @@ class TorchLearner(Learner):
 
     def _on_device(self, batch):
         # Copy the tensors of a micro-batch left on the host to this Learner's
-        # device. A batch already there passes unchanged.
+        # device, materializing its deferred rows one at a time. A batch
+        # already there passes unchanged.
         def leaves(value):
             return value if isinstance(value, RaggedBatch) else (value,)
 
         if all(
-            item.device == self._device
+            not isinstance(item, DeferredRow)
+            and (not torch.is_tensor(item) or item.device == self._device)
             for leaf in tree.flatten(batch)
             for item in leaves(leaf)
-            if torch.is_tensor(item)
         ):
             return batch
 
+        def row_on_device(row):
+            if isinstance(row, DeferredRow):
+                row = torch.from_numpy(row.materialize())
+            return row.to(self._device)
+
         def move(value):
             if isinstance(value, RaggedBatch):
-                return value.map(lambda row: row.to(self._device))
+                return value.map(row_on_device)
             return value.to(self._device) if torch.is_tensor(value) else value
 
         return {
