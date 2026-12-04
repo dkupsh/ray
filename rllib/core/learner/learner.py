@@ -1732,6 +1732,20 @@ class Learner(Checkpointable):
         return all(isinstance(module, api) for api in self.rl_module_required_apis())
 
     @classmethod
+    def actor_concurrency_groups(
+        cls, config: "AlgorithmConfig"
+    ) -> Optional[Dict[str, int]]:
+        """Returns the Ray concurrency groups of this Learner's remote actor.
+
+        Methods outside these groups, among them every call the LearnerGroup
+        makes, run one at a time. A method a subclass assigns to a group with
+        `ray.method(concurrency_group=...)` runs concurrently with the others,
+        so the subclass owns its exclusion from updates. None (default)
+        declares no group.
+        """
+        return None
+
+    @classmethod
     def rl_module_required_apis(cls) -> list[type]:
         """Returns the required APIs for an RLModule to be compatible with this Learner.
 

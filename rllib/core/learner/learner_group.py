@@ -207,11 +207,26 @@ def _get_backend_config(
 
 class _LearnerWorkerGroup(WorkerGroup):
     """A WorkerGroup that kills the Learner actors it created when one fails to
-    start, including those still in their constructors."""
+    start, including those still in their constructors, and declares the
+    Learner class's actor concurrency groups."""
 
     def add_workers(self, num_workers: int):
+        remote_cls = self._remote_cls
+        groups = self._base_cls.actor_concurrency_groups(
+            self._actor_cls_kwargs["config"]
+        )
+        if groups:
+            # Ray takes concurrency groups only where the class is made remote.
+            resources = dict(self.resources_per_worker)
+            remote_cls = ray.remote(
+                num_cpus=resources.pop("CPU", 0),
+                num_gpus=resources.pop("GPU", 0),
+                memory=resources.pop("memory", 0),
+                resources=resources,
+                concurrency_groups=groups,
+            )(self._base_cls)
         actors = [
-            self._remote_cls.options(placement_group=self._placement_group).remote(
+            remote_cls.options(placement_group=self._placement_group).remote(
                 *self._actor_cls_args, **self._actor_cls_kwargs
             )
             for _ in range(num_workers)
