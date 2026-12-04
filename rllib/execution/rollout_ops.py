@@ -2,7 +2,7 @@ import itertools
 import logging
 import time
 from collections import defaultdict
-from typing import List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 import tree
 
@@ -42,6 +42,7 @@ def synchronous_parallel_sample(
     sample_timeout_s: Optional[float] = None,
     random_actions: bool = False,
     continuous: bool = False,
+    is_current: Optional[Callable[[EpisodeType], bool]] = None,
     _uses_new_env_runners: bool = False,
     _return_metrics: bool = False,
 ) -> Union[List[SampleBatchType], SampleBatchType, List[EpisodeType], EpisodeType]:
@@ -79,6 +80,10 @@ def synchronous_parallel_sample(
         continuous: Whether remote workers sample continuously until the quota is
             met, instead of in rounds. Results are ordered as rounds would order
             them: by each worker's call ordinal, then by worker ID.
+        is_current: With `continuous=True` and the new EnvRunner API, which returned
+            episodes count toward the step quota. A worker that returns an episode
+            that is not current receives no further call. Every returned episode is
+            still returned. If None, every episode counts.
         _uses_new_env_runners: Whether the new `EnvRunner API` is used. In this case
             episodes instead of `SampleBatch` objects are returned.
 
@@ -125,6 +130,10 @@ def synchronous_parallel_sample(
             uses_new_env_runners=_uses_new_env_runners,
         )
 
+    if is_current is not None and not (continuous and _uses_new_env_runners):
+        raise ValueError(
+            "`is_current` requires continuous sampling with the new EnvRunner API"
+        )
     sample_continuously = continuous and worker_set.num_remote_workers() > 0
     if sample_continuously:
         if sample_timeout_s is not None:
@@ -138,6 +147,7 @@ def synchronous_parallel_sample(
             ),
             num_steps=lambda batch_or_episodes: num_steps(batch_or_episodes, None),
             max_steps=max_agent_or_env_steps,
+            is_current=is_current,
         )
 
     # Stop collecting batches as soon as one criterium is met.
@@ -245,14 +255,16 @@ def _num_steps_sampled(
     )
 
 
-def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
+def _sample_continuously(*, worker_set, sample, num_steps, max_steps, is_current=None):
     """Keeps one `sample()` call in flight per healthy remote worker.
 
     A returned call is re-issued to its worker until `max_steps` is met (with
     `max_steps=None`, each worker receives one call). Every call in flight is then
     awaited, and its result is kept. The quota counts the returned samples, not
-    their metrics. A worker that fails receives no further call, so once every
-    worker has failed, the results so far are returned even below the quota.
+    their metrics, and with `is_current`, only their current episodes. A worker
+    that fails, or that returns an episode that is not current, receives no
+    further call, so once no worker is left to issue to, the results so far are
+    returned even below the quota.
     The calls carry a tag unique to this invocation. An exception ends the
     invocation only after its calls in flight have returned or failed.
 
@@ -276,6 +288,7 @@ def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
 
     num_returned = defaultdict(int)
     returned = []
+    stale_workers = set()
     steps = 0
     try:
         issue(worker_set.healthy_worker_ids())
@@ -288,9 +301,14 @@ def _sample_continuously(*, worker_set, sample, num_steps, max_steps):
                     (num_returned[worker_id], worker_id, batch_or_episodes, stats_dict)
                 )
                 num_returned[worker_id] += 1
+                if is_current is not None:
+                    current = [e for e in batch_or_episodes if is_current(e)]
+                    if len(current) < len(batch_or_episodes):
+                        stale_workers.add(worker_id)
+                    batch_or_episodes = current
                 steps += num_steps(batch_or_episodes)
             if max_steps is not None and steps < max_steps:
-                issue([worker_id for worker_id, _ in ready])
+                issue([w for w, _ in ready if w not in stale_workers])
     finally:
         # Reached with calls in flight only when an exception ends the loop.
         _retire_calls(worker_set, tag)

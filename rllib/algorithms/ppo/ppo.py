@@ -10,7 +10,7 @@ Detailed documentation: https://docs.ray.io/en/master/rllib-algorithms.html#ppo
 """
 
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Type, Union
 
 from typing_extensions import Self
 
@@ -44,7 +44,7 @@ from ray.rllib.utils.metrics import (
 )
 from ray.rllib.utils.metrics.learner_info import LEARNER_STATS_KEY
 from ray.rllib.utils.schedules.scheduler import Scheduler
-from ray.rllib.utils.typing import ResultDict
+from ray.rllib.utils.typing import EpisodeType, ResultDict
 from ray.util.debug import log_once
 
 if TYPE_CHECKING:
@@ -390,12 +390,25 @@ class PPO(Algorithm):
 
             return PPOTF2Policy
 
+    def continuous_sample_filter(self) -> Optional[Callable[[EpisodeType], bool]]:
+        """Returns which sampled episodes count toward a continuous sample's quota.
+
+        Called once at the start of each continuous sample. A worker that returns
+        an episode for which the filter is false receives no further call in that
+        sample, and the update still receives every episode. None counts every
+        episode.
+        """
+        return None
+
     @override(Algorithm)
     def training_step(self) -> None:
         # Old API stack (Policy, RolloutWorker, Connector).
         if not self.config.enable_env_runner_and_connector_v2:
             return self._training_step_old_api_stack()
 
+        is_current = (
+            self.continuous_sample_filter() if self.config.continuous_sampling else None
+        )
         # Collect batches from sample workers until we have a full batch.
         with self.metrics.log_time((TIMERS, ENV_RUNNER_SAMPLING_TIMER)):
             # Sample in parallel from the workers.
@@ -405,6 +418,7 @@ class PPO(Algorithm):
                     max_agent_steps=self.config.total_train_batch_size,
                     sample_timeout_s=self.config.sample_timeout_s,
                     continuous=self.config.continuous_sampling,
+                    is_current=is_current,
                     _uses_new_env_runners=(
                         self.config.enable_env_runner_and_connector_v2
                     ),
@@ -416,6 +430,7 @@ class PPO(Algorithm):
                     max_env_steps=self.config.total_train_batch_size,
                     sample_timeout_s=self.config.sample_timeout_s,
                     continuous=self.config.continuous_sampling,
+                    is_current=is_current,
                     _uses_new_env_runners=(
                         self.config.enable_env_runner_and_connector_v2
                     ),
