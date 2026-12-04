@@ -1,4 +1,4 @@
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Dict, List
 
 import numpy as np
 
@@ -9,7 +9,6 @@ from ray.rllib.core.rl_module.apis.value_function_api import ValueFunctionAPI
 from ray.rllib.core.rl_module.multi_rl_module import MultiRLModule
 from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.annotations import override
-from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.postprocessing.value_predictions import compute_value_targets
 from ray.rllib.utils.postprocessing.zero_padding import (
@@ -17,8 +16,6 @@ from ray.rllib.utils.postprocessing.zero_padding import (
     unpad_data_if_necessary,
 )
 from ray.rllib.utils.typing import EpisodeType
-
-torch, _ = try_import_torch()
 
 
 class GeneralAdvantageEstimation(ConnectorV2):
@@ -50,9 +47,7 @@ class GeneralAdvantageEstimation(ConnectorV2):
         *,
         gamma,
         lambda_,
-        value_batches: Optional[
-            Callable[[Dict[str, Any]], Iterable[Dict[str, Any]]]
-        ] = None,
+        recorded_values: bool = False,
     ):
         """Initializes a GeneralAdvantageEstimation instance.
 
@@ -67,17 +62,19 @@ class GeneralAdvantageEstimation(ConnectorV2):
                 but increasing bias), while a `lambda_` of 1.0 only incorporates vf
                 predictions at the truncation points of the given episodes or episode
                 chunks (reducing bias but increasing variance).
-            value_batches: An optional function that splits one module's batch into
-                consecutive parts, in row order, for the value function. The values
-                of each part are computed separately, without gradients, and
-                concatenated, which bounds the memory of a value pass over a large
-                batch. A part may also move rows from the host to the module's
-                device. If None, the values of the whole batch are computed at once.
+            recorded_values: Whether to use the value predictions that the
+                EnvRunners recorded under `Columns.VF_PREDS` while acting, instead
+                of computing the value function over the batch. The recording
+                module must hold the weights being trained, as in synchronous
+                sampling with a weight sync after every update. A recorded episode
+                holds no value for the observation after its last step, so every
+                episode must be terminated: neither truncated, including by
+                `AddOneTsToEpisodesAndTruncate`, nor an unfinished chunk.
         """
         super().__init__(input_observation_space, input_action_space)
         self.gamma = gamma
         self.lambda_ = lambda_
-        self.value_batches = value_batches
+        self.recorded_values = recorded_values
 
         # Internal numpy-to-tensor connector to translate GAE results (advantages and
         # vf targets) into tensors.
@@ -99,6 +96,8 @@ class GeneralAdvantageEstimation(ConnectorV2):
         sa_episodes_list = list(
             self.single_agent_episode_iterator(episodes, agents_that_stepped_only=False)
         )
+        if self.recorded_values and not all(e.is_terminated for e in sa_episodes_list):
+            raise ValueError("GAE over recorded values requires terminated episodes")
         # Perform the value nets' forward passes.
         # TODO (sven): We need to check here in the pipeline already, whether a module
         #  should even be updated or not (which we usually do after(!) the Learner
@@ -106,7 +105,7 @@ class GeneralAdvantageEstimation(ConnectorV2):
         #  For now, we'll just check, whether `mid` is in batch and skip if it isn't.
         vf_preds = rl_module.foreach_module(
             func=lambda mid, module: (
-                self._compute_values(module, batch[mid])
+                self._values(module, batch[mid])
                 if mid in batch and isinstance(module, ValueFunctionAPI)
                 else None
             ),
@@ -215,14 +214,7 @@ class GeneralAdvantageEstimation(ConnectorV2):
 
         return batch
 
-    def _compute_values(self, module, module_batch):
-        if self.value_batches is None:
+    def _values(self, module, module_batch):
+        if not self.recorded_values:
             return module.compute_values(module_batch)
-        # GAE reads only the values, so no part keeps an autograd graph alive.
-        with torch.no_grad():
-            return torch.cat(
-                [
-                    module.compute_values(part)
-                    for part in self.value_batches(module_batch)
-                ]
-            )
+        return module_batch[Columns.VF_PREDS]
