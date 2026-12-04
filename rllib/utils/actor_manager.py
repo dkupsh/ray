@@ -689,7 +689,8 @@ class FaultTolerantActorManager:
         """
         # Construct the list of in-flight requests filtered by tag.
         remote_calls, remote_actor_ids, valid_tags = self._filter_calls_by_tag(tags)
-        ready, remote_results = self._fetch_result(
+        # `_fetch_result` retires each ready request as it processes it.
+        _, remote_results = self._fetch_result(
             remote_actor_ids=remote_actor_ids,
             remote_calls=remote_calls,
             tags=valid_tags,
@@ -697,15 +698,6 @@ class FaultTolerantActorManager:
             return_obj_refs=return_obj_refs,
             mark_healthy=mark_healthy,
         )
-
-        for obj_ref, result in zip(ready, remote_results):
-            # Get the tag for this request and decrease outstanding request count by 1.
-            if obj_ref in self._in_flight_req_to_actor_id:
-                tag, actor_id = self._in_flight_req_to_actor_id[obj_ref]
-                self._remote_actor_states[result.actor_id].decrement_requests(tag)
-                # Remove this call from the in-flight list.
-                del self._in_flight_req_to_actor_id[obj_ref]
-
         return remote_results
 
     @DeveloperAPI
@@ -968,6 +960,9 @@ class FaultTolerantActorManager:
 
         # Remote data should already be fetched to local object store at this point.
         remote_results = RemoteCallResults()
+        # The first error that is not a `RayError`, raised once every other ready
+        # call is processed. Only the calls that raise such errors stay in flight.
+        driver_error = None
         for ready in readies:
             # Find the corresponding actor ID for this remote call.
             actor_id = remote_actor_ids[remote_calls.index(ready)]
@@ -976,15 +971,16 @@ class FaultTolerantActorManager:
             # If caller wants ObjectRefs, return directly without resolving.
             if return_obj_refs:
                 remote_results.add_result(actor_id, ResultOrError(result=ready), tag)
+                self._retire_async_req(ready)
                 continue
 
             # Try getting the ready results.
             try:
                 result = ray.get(ready)
 
-            # Any error type other than `RayError` happening during ray.get() ->
-            # Throw exception right here (we don't know how to handle these non-remote
-            # worker issues and should therefore crash).
+            # Any error type other than `RayError` happening during ray.get() is
+            # raised after the other ready calls (we don't know how to handle these
+            # non-remote worker issues and should therefore crash).
             except RayError as e:
                 # Return error to the user.
                 remote_results.add_result(actor_id, ResultOrError(error=e), tag)
@@ -996,6 +992,12 @@ class FaultTolerantActorManager:
                         f"Ray error ({str(e)}), taking actor {actor_id} out of service."
                     )
                 self.set_actor_state(actor_id, healthy=False)
+
+            # Leave this call in flight and keep processing the other ready calls.
+            except Exception as e:
+                if driver_error is None:
+                    driver_error = e
+                continue
 
             # If no errors, add result to `RemoteCallResults` to be returned.
             else:
@@ -1011,6 +1013,11 @@ class FaultTolerantActorManager:
                     )
                     self.set_actor_state(actor_id, healthy=True)
                     self._num_actor_restarts += 1
+
+            self._retire_async_req(ready)
+
+        if driver_error is not None:
+            raise driver_error
 
         # Make sure, to-be-returned results are sound.
         assert len(readies) == len(remote_results)
@@ -1096,6 +1103,12 @@ class FaultTolerantActorManager:
                 valid_tags.append(tag)
 
         return remote_calls, remote_actor_ids, valid_tags
+
+    def _retire_async_req(self, obj_ref: ray.ObjectRef) -> None:
+        """Remove a processed async request from the in-flight requests, if tracked."""
+        if obj_ref in self._in_flight_req_to_actor_id:
+            tag, actor_id = self._in_flight_req_to_actor_id.pop(obj_ref)
+            self._remote_actor_states[actor_id].decrement_requests(tag)
 
     def _remove_async_state(self, actor_id: int):
         """Remove internal async state of for a given actor.

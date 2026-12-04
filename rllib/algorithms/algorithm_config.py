@@ -4971,6 +4971,10 @@ class AlgorithmConfig(_Config):
             logger.warning(errmsg)
 
     def _validate_env_runner_settings(self) -> None:
+        if type(self.continuous_sampling) is not bool:
+            self._value_error(
+                f"`continuous_sampling` ({self.continuous_sampling!r}) must be a bool."
+            )
         if self.continuous_sampling and self.max_requests_in_flight_per_env_runner < 1:
             self._value_error(
                 "`continuous_sampling` keeps one `sample()` call in flight per "
