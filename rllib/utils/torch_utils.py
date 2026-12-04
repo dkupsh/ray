@@ -14,7 +14,7 @@ from ray.rllib.utils.annotations import DeveloperAPI, OldAPIStack, PublicAPI
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.numpy import SMALL_NUMBER
 from ray.rllib.utils.spaces import graph_space_utils
-from ray.rllib.utils.spaces.ragged import RaggedBatch
+from ray.rllib.utils.spaces.ragged import DeferredRow, RaggedBatch
 from ray.rllib.utils.typing import (
     LocalOptimizer,
     NetworkType,
@@ -276,7 +276,11 @@ def convert_to_torch_tensor(
             return item
 
         if isinstance(item, RaggedBatch):
-            return item.map(lambda row: mapping(row, item_stream))
+            return item.map(
+                lambda row: row
+                if isinstance(row, DeferredRow)
+                else mapping(row, item_stream)
+            )
 
         # Special handling for "RepeatedValues" types.
         if isinstance(item, RepeatedValues):
@@ -290,7 +294,14 @@ def convert_to_torch_tensor(
         if torch.is_tensor(item):
             tensor = item
         elif isinstance(item, np.ndarray):
-            # Leave object or string arrays as is.
+            # Leave object or string arrays as is. A deferred row belongs in a
+            # RaggedBatch, which keeps it until a Learner materializes it.
+            if item.dtype == object and any(
+                isinstance(row, DeferredRow) for row in item.flat
+            ):
+                raise TypeError(
+                    "a DeferredRow reached tensor conversion outside a RaggedBatch"
+                )
             if item.dtype == object or item.dtype.type is np.str_:
                 return item
             # If the numpy array is not writable, suppress warnings.
@@ -357,6 +368,40 @@ def convert_to_torch_tensor(
     tensor = graph_space_utils.map_structure(mapping, x)
 
     return tensor
+
+
+@DeveloperAPI
+def materialize_on_device(batch, device=None):
+    """Materializes the deferred rows of a (nested) batch of tensors.
+
+    This is the one place that materializes a `DeferredRow`: each becomes a
+    tensor, one row at a time. Given a device, the batch's tensors, the
+    materialized rows included, are copied there as well.
+
+    Args:
+        batch: A (nested) structure whose leaves are tensors, RaggedBatches of
+            tensors and deferred rows, or other values, which pass unchanged.
+        device: The device to copy the tensors to, or None to keep them where
+            they are.
+
+    Returns:
+        The structure with every deferred row materialized.
+    """
+
+    def place(tensor):
+        return tensor if device is None else tensor.to(device)
+
+    def row(item):
+        if isinstance(item, DeferredRow):
+            item = torch.from_numpy(item.materialize())
+        return place(item)
+
+    def leaf(value):
+        if isinstance(value, RaggedBatch):
+            return value.map(row)
+        return place(value) if torch.is_tensor(value) else value
+
+    return graph_space_utils.map_structure(leaf, batch)
 
 
 @PublicAPI

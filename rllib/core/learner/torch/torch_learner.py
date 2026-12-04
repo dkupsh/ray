@@ -52,9 +52,8 @@ from ray.rllib.utils.metrics import (
     WEIGHTS_SEQ_NO,
 )
 from ray.rllib.utils.numpy import convert_to_numpy
-from ray.rllib.utils.spaces import graph_space_utils
-from ray.rllib.utils.spaces.ragged import RaggedBatch
-from ray.rllib.utils.torch_utils import convert_to_torch_tensor
+from ray.rllib.utils.spaces.ragged import DeferredRow, RaggedBatch
+from ray.rllib.utils.torch_utils import convert_to_torch_tensor, materialize_on_device
 from ray.rllib.utils.typing import (
     ModuleID,
     Optimizer,
@@ -248,25 +247,21 @@ class TorchLearner(Learner):
 
     def _on_device(self, batch):
         # Copy the tensors of a micro-batch left on the host to this Learner's
-        # device. A batch already there passes unchanged.
+        # device, materializing its deferred rows one at a time. A batch
+        # already there passes unchanged.
         def leaves(value):
             return value if isinstance(value, RaggedBatch) else (value,)
 
         if all(
-            item.device == self._device
+            not isinstance(item, DeferredRow)
+            and (not torch.is_tensor(item) or item.device == self._device)
             for leaf in tree.flatten(batch)
             for item in leaves(leaf)
-            if torch.is_tensor(item)
         ):
             return batch
 
-        def move(value):
-            if isinstance(value, RaggedBatch):
-                return value.map(lambda row: row.to(self._device))
-            return value.to(self._device) if torch.is_tensor(value) else value
-
         return {
-            module_id: graph_space_utils.map_structure(move, dict(module_batch))
+            module_id: materialize_on_device(dict(module_batch), self._device)
             for module_id, module_batch in batch.items()
         }
 
@@ -296,6 +291,9 @@ class TorchLearner(Learner):
                         raise self.micro_batch_error(error, micro_batch) from error
                     for mid, loss in losses.items():
                         loss_per_module[mid] = loss_per_module[mid] + loss.detach()
+                    # Release this micro-batch's device copy before the next
+                    # one is made.
+                    del device_batch
             for mid, values in self._pending_row_means.items():
                 self.metrics.log_dict(values, key=mid, window=1)
         finally:

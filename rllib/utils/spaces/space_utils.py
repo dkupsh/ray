@@ -6,7 +6,7 @@ import tree  # pip install dm_tree
 
 from ray.rllib.utils.annotations import DeveloperAPI
 from ray.rllib.utils.spaces import graph_space_utils
-from ray.rllib.utils.spaces.ragged import RaggedArray, RaggedBatch
+from ray.rllib.utils.spaces.ragged import DeferredRow, RaggedArray, RaggedBatch
 
 
 @DeveloperAPI
@@ -379,7 +379,9 @@ def batch(
     def batch_func(*s):
         if isinstance(s[0], RaggedBatch):
             return RaggedBatch(row for part in s for row in part)
-        if isinstance(s[0], RaggedArray):
+        if isinstance(s[0], RaggedArray) or any(
+            isinstance(row, DeferredRow) for row in s
+        ):
             return RaggedBatch(s)
 
         # PATCH: Handle GraphInstances and lists of GraphInstances specially
